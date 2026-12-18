@@ -39,4 +39,5 @@ To publish a release on GitHub, push a tag such as `v1.0.0`; the included workfl
 ## License
 
 MIT
+<img width="959" height="436" alt="Screenshot 2026-12-18 225319" src="https://github.com/user-attachments/assets/f4670347-7473-4851-b018-147a6187d725" />
 
