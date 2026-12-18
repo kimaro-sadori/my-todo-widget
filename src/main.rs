@@ -95,23 +95,52 @@ fn save_config(c: &Config) {
 }
 
 // ---------------- single instance ----------------
-// Two copies running (autostart + manual launch) both react to the shortcut,
-// which looks like the widget "appearing and disappearing by itself".
+// Only one copy runs. Launching the exe again does not start a second copy: it tells
+// the running one to show itself (so a double-click always shows the widget).
+static SHOW_EV: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
 #[cfg(windows)]
-fn already_running() -> bool {
+mod single {
+    use core::ffi::c_void;
     #[link(name = "kernel32")]
     extern "system" {
-        fn CreateMutexW(attr: *const core::ffi::c_void, owner: i32, name: *const u16) -> isize;
+        fn CreateMutexW(attr: *const c_void, owner: i32, name: *const u16) -> isize;
+        fn CreateEventW(attr: *const c_void, manual: i32, initial: i32, name: *const u16) -> isize;
+        fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> isize;
+        fn SetEvent(h: isize) -> i32;
+        fn WaitForSingleObject(h: isize, ms: u32) -> u32;
         fn GetLastError() -> u32;
     }
-    let name: Vec<u16> = "Local\\my-todo-widget-single-instance".encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        h != 0 && GetLastError() == 183 // ERROR_ALREADY_EXISTS (handle stays open until exit)
+    fn w(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
+    const MUTEX: &str = "Local\\my-todo-widget-single-instance";
+    const EVENT: &str = "Local\\my-todo-widget-show";
+
+    /// true => another copy is running; it has been asked to show itself.
+    pub fn already_running() -> bool {
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 0, w(MUTEX).as_ptr());
+            if h != 0 && GetLastError() == 183 {
+                // ERROR_ALREADY_EXISTS; 0x0002 = EVENT_MODIFY_STATE
+                let ev = OpenEventW(0x0002, 0, w(EVENT).as_ptr());
+                if ev != 0 { SetEvent(ev); }
+                return true;
+            }
+            false
+        }
+    }
+    pub fn create_show_event() -> isize {
+        unsafe { CreateEventW(std::ptr::null(), 0, 0, w(EVENT).as_ptr()) }
+    }
+    pub fn show_requested(h: isize) -> bool {
+        h != 0 && unsafe { WaitForSingleObject(h, 0) == 0 }
     }
 }
 #[cfg(not(windows))]
-fn already_running() -> bool { false }
+mod single {
+    pub fn already_running() -> bool { false }
+    pub fn create_show_event() -> isize { 0 }
+    pub fn show_requested(_h: isize) -> bool { false }
+}
 
 // ---------------- keyboard shortcut engine ----------------
 // A shortcut = list of steps. A step = keys held together (a chord).
@@ -219,6 +248,7 @@ struct Shared {
     target: Vec<Step>,
     recording: bool,
     toggle: bool,
+    show: bool,
     recorded: Option<Vec<Step>>,
 }
 
@@ -236,6 +266,10 @@ fn spawn_poller(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
         loop {
             std::thread::sleep(Duration::from_millis(15));
             let now = Instant::now();
+            if single::show_requested(SHOW_EV.load(std::sync::atomic::Ordering::Relaxed)) {
+                shared.lock().unwrap().show = true;
+                ctx.request_repaint();
+            }
             let down = poll_down();
             let (recording, target) = {
                 let s = shared.lock().unwrap();
@@ -479,12 +513,15 @@ impl eframe::App for TodoApp {
         let accent = PALETTE[self.cfg.accent.min(PALETTE.len() - 1)];
 
         // events from the keyboard thread
-        let (toggled, recorded) = {
+        let (toggled, show_now, recorded) = {
             let mut s = self.shared.lock().unwrap();
             let t = s.toggle;
             s.toggle = false;
-            (t, s.recorded.take())
+            let sh = s.show;
+            s.show = false;
+            (t, sh, s.recorded.take())
         };
+        if show_now { self.visible = true; }
         if toggled {
             // never hide the widget because of letters typed into its own task field
             let typing_here = self.visible && self.plain_shortcut && ctx.wants_keyboard_input();
@@ -741,7 +778,8 @@ impl eframe::App for TodoApp {
 }
 
 fn main() -> eframe::Result<()> {
-    if already_running() { return Ok(()); }
+    if single::already_running() { return Ok(()); }
+    SHOW_EV.store(single::create_show_event(), std::sync::atomic::Ordering::Relaxed);
     let cfg = load_config();
     let start_hidden = std::env::args().any(|a| a == "--hidden");
     set_autostart(cfg.autostart);
@@ -760,4 +798,3 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| Ok(Box::new(TodoApp::new(cc, cfg, start_hidden)))),
     )
 }
-
