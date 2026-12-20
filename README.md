@@ -1,43 +1,50 @@
 # My Todo Widget
+
 <p align="center"><img src="logo.png" width="120" alt="My Todo Widget logo"></p>
 
-A tiny, always-on-top to-do list for your Windows desktop. Light, fast and made to be pretty. Pick your own color in Settings.
+A tiny, always-on-top to-do list for your Windows desktop. Light, fast and made to be pretty.
 
 ## Features
-
-* Compact task list that floats above your other windows. Drag it anywhere.
-* Tasks are never removed by accident: check one off and it stays (struck through), click the circle again to undo, or press **x** to delete it.
-* Hover the widget and click the settings icon: transparency, screen-edge margin, accent color (Ocean, Violet, Rose, Mint, Sunset, Graphite), show/hide shortcut, Start with Windows, and **Add a task**.
-* Settings close the moment your mouse leaves the widget.
-* Global show/hide shortcut (default **Ctrl+Shift+T**). It only reacts to the exact shortcut, and the widget never steals focus from what you are typing.
-* Only one copy can run at a time. Very low CPU use: it sleeps when nothing is happening.
-* Your tasks and settings are saved locally; nothing leaves your computer.
+- **Tasks with subtasks**: click the small arrow beside a task to open its subtasks. Add, check off, rename (double-click) and delete them. Nothing is removed automatically.
+- **Add tasks right on the widget**: click **+ Add task** (or **+ Add subtask**), type, **Enter** to add, **Esc** to cancel.
+- **Backgrounds**: pick a preset color, type a custom `#RRGGBB`, or choose your own picture (stored locally, shrunk to a few hundred KB). Text stays readable on light and dark backgrounds.
+- Accent colors, transparency, screen-edge margin, custom show/hide shortcut (default **Ctrl+Shift+T**), Start with Windows.
+- Settings: About (version and where your data is stored), Feedback, Quit app, Uninstall.
+- Very light: one small exe, no installer needed, idle CPU is near zero (event driven, no timers polling the keyboard).
 
 ## Download
+Go to **Releases** and pick one:
+- `my-todo-widget.exe`: portable, just double-click it.
+- `my-todo-widget-setup-2.0.0.exe`: installer (Start Menu shortcut, optional Desktop shortcut and Start with Windows, clean uninstall).
 
-Grab `my-todo-widget.exe` from the **Releases** page and double-click it. No installer needed.
+Windows may say "Windows protected your PC" because the app is not code-signed: click **More info**, then **Run anyway**.
+
+The app needs nothing else installed. It is built with a statically linked C runtime, so the "VCRUNTIME140.dll is missing" error does not occur. Windows 10/11, 64-bit (also runs on ARM PCs through Windows emulation). It needs a working graphics driver with OpenGL 2.0+ (normal on any PC that has its graphics driver installed).
+
+## Your data
+Saved in `%APPDATA%\my-todo-widget` (`config.json`, `background.jpg`). Back up by copying that folder while the app is closed. Nothing is ever sent anywhere; Feedback only opens your browser when you click it.
 
 ## Build it yourself
-
-Install [Rust](https://rustup.rs), then:
+Install [Rust](https://rustup.rs) (MSVC toolchain), then:
 
 ```powershell
 cargo build --release
 ```
 
-The program is created at `target\\\\\\\\release\\\\\\\\my-todo-widget.exe`.
+The portable exe is `target\release\my-todo-widget.exe`.
 
-To publish a release on GitHub, push a tag such as `v1.0.0`; the included workflow builds the exe and attaches it automatically.
+**Installer (optional):** install [Inno Setup 6](https://jrsoftware.org/isdl.php), then
+
+```powershell
+iscc installer\my-todo-widget.iss
+```
+
+The installer is created in `dist\`. To check size, memory and CPU: `powershell -ExecutionPolicy Bypass -File tools\measure.ps1`.
 
 ## Notes
-
-* The shortcut works while the program is running, even when the widget is hidden. Enable **Start with Windows** so it is always ready. This is on by default and can be switched off in Settings.
-* To fully exit, end `my-todo-widget.exe` in Task Manager.
-* Data lives in `%APPDATA%\\\\\\\\my-todo-widget\\\\\\\\config.json`.
-* Windows only.
+- The shortcut is registered with Windows (`RegisterHotKey`), the same mechanism other apps use for global hotkeys. The app does not watch the keyboard: Windows only tells it when your exact combination (for example Ctrl+Shift+R) is pressed, so typing in other programs is never seen or affected. Set it in the settings (gear): click the shortcut box and press the combination once; it is saved automatically.
+- To fully exit: Settings, **Quit app** (or end `my-todo-widget.exe` in Task Manager).
+- Windows only.
 
 ## License
-
 MIT
-<img width="959" height="436" alt="Screenshot 2026-12-18 225319" src="https://github.com/user-attachments/assets/f4670347-7473-4851-b018-147a6187d725" />
-
