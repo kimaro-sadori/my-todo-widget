@@ -1,0 +1,17 @@
+diff a/src/tests.rs b/src/tests.rs	(rejected hunks)
+@@ -327,3 +327,15 @@
+     assert!(h.app.cfg.tasks[0].timer.unwrap().finished);
+     assert!(!h.app.cfg.tasks[0].done); // never completed automatically by default
+ }
++
++#[test]
++fn window_move_releases_the_pointer_once() {
++    let mut h = H::new(three(), false);
++    h.app.release_drag = true;
++    let mut raw = egui::RawInput::default();
++    eframe::App::raw_input_hook(&mut h.app, &h.ctx, &mut raw);
++    assert!(matches!(raw.events[..], [egui::Event::PointerButton { pressed: false, .. }]));
++    raw.events.clear();
++    eframe::App::raw_input_hook(&mut h.app, &h.ctx, &mut raw);
++    assert!(raw.events.is_empty());
++}

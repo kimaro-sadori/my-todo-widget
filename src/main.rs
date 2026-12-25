@@ -7,6 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod list;
+mod model;
+mod win;
+use list::Draw;
+use model::{Node, Timer};
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 // Where "Feedback" opens (the user's own browser, only when they click it).
 // Point this at your own issue tracker / form if you move the project.
@@ -40,7 +46,11 @@ fn parse_hex(s: &str) -> Option<[u8; 3]> {
     let v = u32::from_str_radix(t, 16).ok()?;
     Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
-const W: f32 = 270.0; // fixed width, height follows the tasks
+const DEF_W: f32 = 270.0; // default width (Settings: 240..520), height follows the tasks
+const MIN_W: f32 = 240.0;
+const MAX_W: f32 = 520.0;
+const SCHEMA: u32 = 3;
+const SLIDE_S: f32 = 0.18;
 
 // Accent colours everyone can pick from Settings.
 const PALETTE: [Color32; 6] = [
@@ -62,26 +72,6 @@ fn safe_clamp(v: f32, min: f32, max: f32) -> f32 { if max < min { min } else { v
 
 // ---------------- config ----------------
 #[derive(Serialize, Deserialize, Clone)]
-struct Sub {
-    id: u64,
-    text: String,
-    #[serde(default)]
-    done: bool,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-struct Task {
-    id: u64,
-    text: String,
-    #[serde(default)]
-    done: bool,
-    #[serde(default)]
-    subs: Vec<Sub>, // old config files have no subtasks: they load fine
-    #[serde(skip)]
-    open: bool,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 struct Config {
     #[serde(default = "default_pos_x")]
@@ -96,7 +86,13 @@ struct Config {
     accent: usize,
     bg_mode: u8, // 0 = original, 1 = colour, 2 = image
     bg_color: [u8; 3],
-    tasks: Vec<Task>,
+    tasks: Vec<Node>,
+    schema_version: u32,
+    width: f32,
+    slide: bool,
+    compat: bool,           // opaque window, no transparency
+    timer_marks_done: bool,
+    timer_sound: bool,
     next_id: u64,
     hidden: Vec<u64>, // ids of tasks / subtasks whose text is hidden (visual privacy only)
 }
@@ -107,12 +103,18 @@ fn default_margin() -> f32 { 12.0 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { pos_x: default_pos_x(), pos_y: default_pos_y(), margin: default_margin(), alpha: 235, shortcut: "Ctrl+Shift+T".into(), autostart: true, accent: 0, bg_mode: 0, bg_color: [255, 255, 255], tasks: vec![], next_id: 1, hidden: vec![] }
+        Self { pos_x: default_pos_x(), pos_y: default_pos_y(), margin: default_margin(), alpha: 235, shortcut: "Ctrl+Shift+T".into(), autostart: true, accent: 0, bg_mode: 0, bg_color: [255, 255, 255], tasks: vec![], schema_version: SCHEMA, width: DEF_W, slide: true, compat: false, timer_marks_done: false, timer_sound: true, next_id: 1, hidden: vec![] }
     }
 }
 
 fn data_dir() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("my-todo-widget")
+    // tests must never touch the real task list
+    let base = if cfg!(test) {
+        std::env::temp_dir().join(format!("mtw-test-{}", std::process::id()))
+    } else {
+        dirs::config_dir().unwrap_or_else(|| PathBuf::from("."))
+    };
+    base.join("my-todo-widget")
 }
 /// A path for display / copying without the Windows user name:
 /// C:\Users\<name>\AppData\Roaming\x -> %APPDATA%\x  (the real path is still what the app uses).
@@ -129,29 +131,57 @@ fn private_path(p: &std::path::Path) -> String {
 }
 fn config_path() -> PathBuf { data_dir().join("config.json") }
 fn bg_path() -> PathBuf { data_dir().join("background.jpg") }
-fn load_config() -> Config {
-    let p = config_path();
-    if let Ok(s) = std::fs::read_to_string(&p) {
-        match serde_json::from_str::<Config>(&s) {
-            Ok(c) => return c,
-            // unreadable file: keep a copy so tasks are never silently lost
-            Err(_) => { let _ = std::fs::copy(&p, p.with_extension("json.bak")); }
+/// Parses a config of any version and makes it consistent.
+fn parse_config(s: &str) -> Option<Config> {
+    let mut de = serde_json::Deserializer::from_str(s.trim_start_matches('\u{feff}'));
+    de.disable_recursion_limit(); // deep subtask trees (the UI caps the depth)
+    let mut c = Config::deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    c.schema_version = SCHEMA;
+    c.width = if c.width.is_finite() { c.width.clamp(MIN_W, MAX_W) } else { DEF_W };
+    model::sync(&mut c.tasks);
+    Some(c)
+}
+fn read_retry(p: &std::path::Path) -> Option<String> {
+    for _ in 0..5 {
+        match std::fs::read_to_string(p) {
+            Ok(s) => return Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => std::thread::sleep(Duration::from_millis(100)), // briefly locked (antivirus, sync)
         }
     }
-    Config::default()
+    None
+}
+/// Returns the config and, if something was wrong, a short notice for the user.
+fn load_from(p: &std::path::Path) -> (Config, Option<String>) {
+    let bak = p.with_extension("json.bak");
+    if let Some(c) = read_retry(p).and_then(|s| parse_config(&s)) { return (c, None); }
+    let had_main = p.exists();
+    if had_main {
+        let _ = std::fs::copy(p, p.with_extension("json.corrupt")); // never lose the original
+    }
+    if let Some(c) = read_retry(&bak).and_then(|s| parse_config(&s)) {
+        let _ = std::fs::remove_file(p); // so the next save cannot rotate a bad file over the good backup
+        return (c, Some("Your list was restored from the backup.".into()));
+    }
+    let note = had_main.then(|| "The task file was unreadable. A copy was kept as config.json.corrupt.".to_string());
+    (Config::default(), note)
+}
+fn save_to(p: &std::path::Path, c: &Config) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = p.parent() { std::fs::create_dir_all(parent)?; }
+    let s = serde_json::to_string_pretty(c)?;
+    // temp file, flush, then rename: a crash can never leave a half-written list
+    let tmp = p.with_extension("json.tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(s.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    if p.exists() { let _ = std::fs::copy(p, p.with_extension("json.bak")); }
+    std::fs::rename(&tmp, p)
 }
 fn save_config(c: &Config) {
-    let p = config_path();
-    if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(s) = serde_json::to_string_pretty(c) {
-        // write to a temp file first so a crash can never leave a half-written list
-        let tmp = p.with_extension("json.tmp");
-        if std::fs::write(&tmp, s).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
-        }
-    }
+    let _ = save_to(&config_path(), c);
 }
 
 // ---------------- single instance ----------------
@@ -355,6 +385,55 @@ fn key_to_vk(k: egui::Key) -> Option<u8> {
 struct Shared {
     toggle: bool, // the registered combination was pressed
     show: bool,   // the exe was started a second time: show the widget
+    due: bool,    // a countdown ended
+    hk_ok: bool,  // a delayed shortcut registration succeeded
+}
+
+/// Raises a flag and shows the window. A hidden window is not repainted, so showing cannot be left to the UI.
+fn wake(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, set: impl FnOnce(&mut Shared)) {
+    if let Ok(mut s) = shared.lock() {
+        set(&mut s);
+        win::show_async();
+    }
+    ctx.request_repaint();
+}
+
+/// Sleeps until the earliest countdown ends. Without a countdown it sleeps indefinitely.
+#[derive(Clone, Default)]
+struct Alarm(Arc<(Mutex<Option<u64>>, std::sync::Condvar)>);
+impl Alarm {
+    fn start(shared: Arc<Mutex<Shared>>, ctx: egui::Context) -> Alarm {
+        let a = Alarm::default();
+        let b = a.clone();
+        std::thread::spawn(move || {
+            let (m, cv) = &*b.0;
+            let mut g = m.lock().unwrap();
+            loop {
+                let next = *g;
+                match next {
+                    None => g = cv.wait(g).unwrap(),
+                    Some(at) => {
+                        let now = model::now_ms();
+                        if now >= at {
+                            *g = None;
+                            drop(g);
+                            wake(&shared, &ctx, |s| s.due = true);
+                            g = m.lock().unwrap();
+                        } else {
+                            // capped at 15 s so that time spent asleep or a clock change is noticed
+                            g = cv.wait_timeout(g, Duration::from_millis((at - now).min(15_000))).unwrap().0;
+                        }
+                    }
+                }
+            }
+        });
+        a
+    }
+    fn set(&self, at: Option<u64>) {
+        let (m, cv) = &*self.0;
+        let mut g = m.lock().unwrap();
+        if *g != at { *g = at; cv.notify_one(); }
+    }
 }
 
 /// RegisterHotKey lives on its own thread: WM_HOTKEY is delivered to the thread that registered it,
@@ -374,6 +453,8 @@ mod hotkey {
         fn GetMessageW(m: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
         fn PeekMessageW(m: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
         fn PostThreadMessageW(tid: u32, msg: u32, w: usize, l: isize) -> i32;
+        fn SetTimer(hwnd: isize, id: usize, ms: u32, f: isize) -> usize;
+        fn KillTimer(hwnd: isize, id: usize) -> i32;
     }
     #[link(name = "kernel32")]
     extern "system" {
@@ -400,18 +481,38 @@ mod hotkey {
                 PeekMessageW(&mut m, 0, 0, 0, 0); // makes sure this thread has a message queue
                 let _ = ready_tx.send(GetCurrentThreadId());
                 let mut registered = false;
+                let (mut want_mods, mut want_vk) = (0u32, 0u32);
+                let (mut retry, mut tries) = (0usize, 0u32); // Windows timer id while another program holds the keys
                 while GetMessageW(&mut m, 0, 0, 0) > 0 {
                     match m.message {
-                        WM_HOTKEY if m.wparam == HOTKEY_ID as usize => {
-                            if let Ok(mut s) = shared.lock() { s.toggle = true; }
-                            ctx.request_repaint();
-                        }
+                        WM_HOTKEY if m.wparam == HOTKEY_ID as usize => wake(&shared, &ctx, |s| s.toggle = true),
                         CMD_SET => {
+                            if retry != 0 { KillTimer(0, retry); retry = 0; }
                             if registered { UnregisterHotKey(0, HOTKEY_ID); }
-                            registered = RegisterHotKey(0, HOTKEY_ID, m.wparam as u32 | MOD_NOREPEAT, m.lparam as u32) != 0;
-                            let _ = reply_tx.send(if registered { Ok(()) } else { Err(GetLastError()) });
+                            want_mods = m.wparam as u32 | MOD_NOREPEAT;
+                            want_vk = m.lparam as u32;
+                            registered = RegisterHotKey(0, HOTKEY_ID, want_mods, want_vk) != 0;
+                            let err = if registered { 0 } else { GetLastError() };
+                            let _ = reply_tx.send(if registered { Ok(()) } else { Err(err) });
+                            if !registered { tries = 0; retry = SetTimer(0, 0, 500, 0); }
+                        }
+                        0x0113 if retry != 0 && m.wparam == retry => { // WM_TIMER
+                            tries += 1;
+                            registered = RegisterHotKey(0, HOTKEY_ID, want_mods, want_vk) != 0;
+                            if registered || tries >= 60 {
+                                KillTimer(0, retry);
+                                retry = 0;
+                                if registered {
+                                    if let Ok(mut s) = shared.lock() { s.hk_ok = true; }
+                                    ctx.request_repaint();
+                                }
+                            } else if tries == 20 {
+                                KillTimer(0, retry);
+                                retry = SetTimer(0, 0, 5000, 0); // half a second for 10 s, then every 5 s
+                            }
                         }
                         CMD_CLEAR => {
+                            if retry != 0 { KillTimer(0, retry); retry = 0; }
                             if registered { UnregisterHotKey(0, HOTKEY_ID); registered = false; }
                             let _ = reply_tx.send(Ok(()));
                         }
@@ -461,28 +562,7 @@ mod hotkey {
     }
 }
 
-// ---------------- autostart ----------------
-#[cfg(windows)]
-fn set_autostart(on: bool) {
-    use std::os::windows::process::CommandExt;
-    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    let mut c = std::process::Command::new("reg");
-    if on {
-        if let Ok(exe) = std::env::current_exe() {
-            let val = format!("\"{}\" --hidden", exe.display());
-            c.arg("add").arg(key).arg("/v").arg("my-todo-widget").arg("/t").arg("REG_SZ")
-                .arg("/d").arg(val.as_str()).arg("/f");
-        } else {
-            return;
-        }
-    } else {
-        c.arg("delete").arg(key).arg("/v").arg("my-todo-widget").arg("/f");
-    }
-    c.creation_flags(0x08000000);
-    let _ = c.output();
-}
-#[cfg(not(windows))]
-fn set_autostart(_on: bool) {}
+use win::set_autostart;
 
 // ---------------- small Windows helpers ----------------
 #[cfg(windows)]
@@ -573,7 +653,7 @@ fn portable_cleanup(delete_data: bool) {
     set_autostart(false);
     if delete_data {
         let d = data_dir();
-        for f in ["config.json", "config.json.bak", "config.json.tmp", "background.jpg", "background.tmp.jpg"] {
+        for f in ["config.json", "config.json.bak", "config.json.tmp", "config.json.corrupt", "background.jpg", "background.tmp.jpg"] {
             let _ = std::fs::remove_file(d.join(f));
         }
         let _ = std::fs::remove_dir(&d); // only succeeds when empty: unrelated files are never touched
@@ -766,18 +846,6 @@ fn paint_ghost(ctx: &egui::Context, text: &str, rect: Rect, accent: Color32, pal
     p.galley(Pos2::new(rect.left() + 8.0, rect.center().y - g.size().y / 2.0), g, pal.ink);
 }
 
-/// Moves one element inside a list (used for drag-and-drop ordering).
-fn move_item<T>(v: &mut Vec<T>, from: usize, to: usize) {
-    if from < v.len() && to < v.len() && from != to {
-        let x = v.remove(from);
-        v.insert(to, x);
-    }
-}
-
-/// Which list element is being dragged by its handle.
-#[derive(Clone, Copy, PartialEq)]
-enum Drag { Task(u64), Sub(u64, u64) }
-
 #[derive(PartialEq, Clone, Copy)]
 enum Ev { None, Enter, Esc, Blur }
 
@@ -879,8 +947,6 @@ struct TodoApp {
     hotkey: Option<hotkey::Hotkey>,
     combo: Combo,                // the saved combination (what config.json holds)
     hk_error: Option<String>,    // Windows refused to register `combo` (e.g. another program owns it)
-    hk_retries: u32,
-    hk_retry_at: f64,
     now_t: f64,                  // egui time of the current frame
     // layout / startup
     chrome_h: f32,               // card height that is not the task list (margins...), measured
@@ -888,27 +954,38 @@ struct TodoApp {
     stable: u32,                 // consecutive frames with the window already at its wanted size
     ready: bool,                 // first correctly sized frame reached: nothing is drawn before this
     card_h: f32,                 // height of the visible card (animated); the window may be taller while subtasks animate
-    win_prev: f32,               // window height wanted on the previous frame
-    win_moved: f64,              // last time that wanted height changed
     settle_until: f64,           // keep repainting until then (after a window resize)
-    sent_h: f32,                 // last window height requested (avoids repeating the same resize command)
+    sent_h: f32,                 // last window size requested (avoids repeating the same resize command)
+    sent_w: f32,
     sent_n: u32,                 // frames since it was requested
     sa_want: f32,                // task list height wanted on the previous frame (the list is sized by this, not by the window)
     sa_want_cfg: bool,           // show_settings state that sa_want was measured in
-    win_h: f32,                  // window height actually requested (the card plus a little spare room)
-    unhov_since: f64,            // since when the pointer has been off the card (0 = it is on the card)
+    release_drag: bool,          // Windows swallows the button release after a window move
     set_prev: bool,              // the settings panel was open on the previous frame
     share_until: f64,            // "Download link copied!" is shown until this time
-    hold_h: f32,                 // window height kept while subtasks collapse, so the window shrinks once at the end
     measured: bool,              // the card has been laid out at least once (even if it starts hidden)
     add_prev: bool,              // the "new task" input was open on the previous frame
     snap_until: f64,             // until this time the list keeps the input row in view
     last_n: usize,               // number of tasks on the previous frame
     last_mon_y: f32,
+    // timers
+    alarm: Alarm,
+    timer_edit: Option<u64>,
+    timer_buf: String,
+    timer_down: bool,
+    timer_hm: bool,
+    timer_error: Option<&'static str>,
+    pulse_until: f64,
+    // show / hide
+    slide_p: f32,                // 0 = hidden, 1 = fully shown
+    sliding: bool,               // the window is away from its saved position
+    clip_last: (i32, i32, i32, win::Area),
+    width_edit: f32,
+    notice: Option<String>,
     // scrollbars (drawn by left_bar) and drag & drop
     task_bar_off: Option<f32>,
     set_bar_off: Option<f32>,
-    drag: Option<Drag>,
+    drag: Option<u64>,
     drop_to: Option<usize>,      // final index the dragged row would take if released now
     want_h: f32,
     expected: Option<Pos2>,
@@ -923,7 +1000,7 @@ struct TodoApp {
     adding_sub: Option<u64>,
     sub_buf: String,
     focus_sub: bool,
-    editing: Option<(u64, Option<u64>)>,
+    editing: Option<u64>,
     edit_buf: String,
     focus_edit: bool,
     // background
@@ -940,12 +1017,6 @@ struct TodoApp {
     applied_theme: Option<(usize, bool)>,
     hover_row: Option<u64>,
     shortcut_saved: bool,
-}
-
-/// A task that has subtasks is done exactly when all of its subtasks are done.
-/// (A task without subtasks keeps whatever state it has.)
-fn sync_parent(t: &mut Task) {
-    if !t.subs.is_empty() { t.done = t.subs.iter().all(|s| s.done); }
 }
 
 /// What the widget's own window saw while the shortcut box was recording.
@@ -966,11 +1037,8 @@ impl TodoApp {
             d
         });
         cfg.accent = cfg.accent.min(PALETTE.len() - 1);
-        for t in cfg.tasks.iter_mut() { // make older saved lists consistent
-            let d = t.done;
-            sync_parent(t);
-            if t.done != d { needs_save = true; }
-        }
+        model::sync(&mut cfg.tasks);
+        cfg.width = cfg.width.clamp(MIN_W, MAX_W);
         let shared = Arc::new(Mutex::new(Shared::default()));
         // register the saved combination with Windows (this runs at every start, including after a Windows restart)
         let hotkey = hotkey::Hotkey::start(shared.clone(), egui_ctx.clone());
@@ -984,8 +1052,7 @@ impl TodoApp {
             let ev = SHOW_EV.load(Ordering::Relaxed);
             std::thread::spawn(move || {
                 while single::wait_show(ev) {
-                    sh.lock().unwrap().show = true;
-                    cx.request_repaint();
+                    wake(&sh, &cx, |s| s.show = true);
                 }
             });
         }
@@ -997,11 +1064,15 @@ impl TodoApp {
             }
         }
         let hex_buf = format!("#{:02X}{:02X}{:02X}", cfg.bg_color[0], cfg.bg_color[1], cfg.bg_color[2]);
+        let alarm = Alarm::start(shared.clone(), egui_ctx.clone());
+        let width_edit = cfg.width;
         Self {
+            release_drag: false, alarm, timer_edit: None, timer_buf: "25:00".into(), timer_down: true, timer_hm: false, timer_error: None, pulse_until: 0.0,
+            slide_p: if start_hidden { 0.0 } else { 1.0 }, sliding: false, clip_last: (-1, -1, -1, win::Area::default()), width_edit, notice: None,
             cfg, shared, new_task: String::new(), show_settings: false, recording: false, rec_error: None,
             visible: !start_hidden, applied_visible: None, needs_save,
-            hotkey, combo, hk_error, hk_retries: 0, hk_retry_at: 0.0, now_t: 0.0,
-            chrome_h: 20.0, frames: 0, stable: 0, ready: false, card_h: 120.0, win_prev: 0.0, win_moved: 0.0, settle_until: 0.0, sent_h: 0.0, sent_n: 0, sa_want: 0.0, sa_want_cfg: false, share_until: 0.0, win_h: 0.0, unhov_since: 0.0, set_prev: false, hold_h: 0.0, measured: false, add_prev: false, snap_until: 0.0, last_n: 0, last_mon_y: 0.0,
+            hotkey, combo, hk_error, now_t: 0.0,
+            chrome_h: 20.0, frames: 0, stable: 0, ready: false, card_h: 120.0, settle_until: 0.0, sent_h: 0.0, sent_w: 0.0, sent_n: 0, sa_want: 0.0, sa_want_cfg: false, share_until: 0.0, set_prev: false, measured: false, add_prev: false, snap_until: 0.0, last_n: 0, last_mon_y: 0.0,
             task_bar_off: None, set_bar_off: None, drag: None, drop_to: None,
             want_h: 120.0, expected: None, last_pos: Pos2::ZERO, still: 0, pos_dirty: false, grace: 0.0,
             adding_task: false, add_dismissed: false, focus_add: false,
@@ -1027,7 +1098,7 @@ impl TodoApp {
         let t = self.new_task.trim().to_string();
         if t.is_empty() { return; }
         let id = self.next_id();
-        self.cfg.tasks.push(Task { id, text: t, done: false, subs: vec![], open: false });
+        self.cfg.tasks.push(Node { id, text: t, ..Default::default() });
         self.new_task.clear();
         self.needs_save = true;
     }
@@ -1036,11 +1107,11 @@ impl TodoApp {
         let t = self.sub_buf.trim().to_string();
         if t.is_empty() { return; }
         let id = self.next_id();
-        if let Some(task) = self.cfg.tasks.iter_mut().find(|x| x.id == tid) {
-            task.subs.push(Sub { id, text: t, done: false });
-            sync_parent(task); // a new open subtask reopens the parent
+        if let Some(task) = model::find_mut(&mut self.cfg.tasks, tid) {
+            task.subs.push(Node { id, text: t, ..Default::default() });
             self.needs_save = true;
         }
+        model::sync(&mut self.cfg.tasks); // a new open subtask reopens every ancestor
         self.sub_buf.clear();
     }
 
@@ -1052,7 +1123,6 @@ impl TodoApp {
             Some(h) => h.set(&self.combo).err(),
             None => Some("The shortcut service could not start.".into()),
         };
-        if self.hk_error.is_some() { self.hk_retry_at = self.now_t + 5.0; }
     }
 
     fn set_recording(&mut self, on: bool) {
@@ -1090,14 +1160,11 @@ impl TodoApp {
     }
 
     fn finish_edit(&mut self, save: bool) {
-        if let Some((tid, sid)) = self.editing.take() {
+        if let Some(id) = self.editing.take() {
             let t = self.edit_buf.trim().to_string();
             if save && !t.is_empty() {
-                if let Some(task) = self.cfg.tasks.iter_mut().find(|x| x.id == tid) {
-                    match sid {
-                        None => task.text = t,
-                        Some(sid) => if let Some(sub) = task.subs.iter_mut().find(|x| x.id == sid) { sub.text = t },
-                    }
+                if let Some(n) = model::find_mut(&mut self.cfg.tasks, id) {
+                    n.text = t;
                     self.needs_save = true;
                 }
             }
@@ -1137,10 +1204,15 @@ impl TodoApp {
     fn layout_sig(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        for t in &self.cfg.tasks {
-            (t.id, t.done, t.open, t.subs.len(), t.text.len()).hash(&mut h);
-            for x in &t.subs { (x.id, x.done, x.text.len()).hash(&mut h); }
+        fn walk(v: &[Node], h: &mut std::collections::hash_map::DefaultHasher) {
+            for n in v {
+                (n.id, n.done, n.open, n.subs.len(), n.text.len()).hash(h);
+                n.timer.map(|t| (t.down, t.finished, t.started_ms)).hash(h);
+                walk(&n.subs, h);
+            }
         }
+        walk(&self.cfg.tasks, &mut h);
+        (self.timer_edit, self.timer_down, self.timer_error, self.notice.is_some(), self.cfg.width.to_bits(), self.cfg.compat).hash(&mut h);
         self.cfg.hidden.len().hash(&mut h);
         (self.show_settings, self.show_about, self.uninstall_step, self.adding_task, self.add_dismissed, self.adding_sub, self.editing).hash(&mut h);
         (self.visible, self.recording, self.drag.is_some(), self.cfg.bg_mode, self.cfg.accent, self.cfg.alpha, self.cfg.margin.to_bits(), self.cfg.bg_color).hash(&mut h);
@@ -1150,7 +1222,19 @@ impl TodoApp {
 
 impl eframe::App for TodoApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.cfg.compat {
+            let c = if self.cfg.bg_mode == 1 { self.cfg.bg_color } else { [255, 255, 255] };
+            return [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0];
+        }
         egui::Rgba::TRANSPARENT.to_array()
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // without this egui still believes the button is held: stuck highlights, lost clicks, no second drag
+        if std::mem::take(&mut self.release_drag) {
+            let pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
+            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1190,16 +1274,39 @@ impl TodoApp {
         }
         let picking = self.picking.load(Ordering::SeqCst);
 
-        // events from the global shortcut (Windows) and from a second launch of the exe
-        let (toggled, show_now) = {
+        // events from the global shortcut, a second launch and the countdown thread
+        let (toggled, show_now, due, hk_ok) = {
             let mut s = self.shared.lock().unwrap();
-            let r = (s.toggle, s.show);
+            let r = (s.toggle, s.show, s.due, s.hk_ok);
             s.toggle = false;
             s.show = false;
+            s.due = false;
+            s.hk_ok = false;
             r
         };
         if show_now { self.visible = true; }
         if toggled && !self.recording { self.visible = !self.visible; }
+        if hk_ok { self.hk_error = None; }
+
+        // countdowns that ended (also while the PC was off or asleep)
+        let now_ms = model::now_ms();
+        let mut fired = vec![];
+        model::fire_due(&mut self.cfg.tasks, now_ms, &mut fired);
+        if !fired.is_empty() {
+            for id in &fired {
+                model::reveal(&mut self.cfg.tasks, *id);
+                if self.cfg.timer_marks_done {
+                    if let Some(n) = model::find_mut(&mut self.cfg.tasks, *id) { model::set_all(n, true); }
+                }
+            }
+            model::sync(&mut self.cfg.tasks);
+            self.visible = true; // shown without taking keyboard focus
+            self.pulse_until = now + 10.0;
+            self.needs_save = true;
+            if self.cfg.timer_sound { win::beep(); }
+        } else if due {
+            ctx.request_repaint();
+        }
 
         // recording a new shortcut: the keys are read from this window only (nothing global is listening)
         if self.recording {
@@ -1218,7 +1325,6 @@ impl TodoApp {
                             self.recording = false;
                             self.rec_error = None;
                             self.hk_error = None;
-                            self.hk_retries = 0;
                             self.shortcut_saved = true;
                         }
                         Some(Err(why)) => self.rec_error = Some(format!("{} is {}. Try another.", c.fmt(), why)),
@@ -1227,24 +1333,41 @@ impl TodoApp {
                 },
             }
         }
-        // the saved shortcut could not be registered (another program owns it): keep retrying for a while
-        if self.hk_error.is_some() && !self.recording && self.hk_retries < 24 && now >= self.hk_retry_at {
-            self.hk_retries += 1;
-            self.register_saved();
-        }
-
-        // hidden = transparent + click-through (app keeps running); never grabs keyboard focus by itself
+        let have_window = win::find_window();
         if self.applied_visible != Some(self.visible) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(!self.visible));
             if !self.visible {
                 self.show_settings = false;
+                self.timer_edit = None;
                 if self.recording { self.set_recording(false); }
             }
             self.applied_visible = Some(self.visible);
         }
-        let fade = ctx.animate_bool_with_time(egui::Id::new("vis"), self.visible, 0.16);
-        let fade_vis = fade;
-        let fade = if self.ready { fade } else { 0.0 }; // laid out and measured, but not shown until correctly sized
+        // slide / fade progress; reversing mid-way is fine when the shortcut is pressed repeatedly
+        let goal = if self.visible { 1.0 } else { 0.0 };
+        if self.slide_p != goal {
+            if !self.cfg.slide || !win::animations_enabled() {
+                self.slide_p = goal;
+            } else {
+                let dt = ctx.input(|i| i.stable_dt).min(1.0 / 30.0);
+                let step = dt / SLIDE_S;
+                self.slide_p = if goal > self.slide_p { (self.slide_p + step).min(goal) } else { (self.slide_p - step).max(goal) };
+            }
+            ctx.request_repaint();
+        }
+        let eased = 1.0 - (1.0 - self.slide_p).powi(3); // ease-out
+        let fade_vis = eased;
+        let fade = if self.ready { eased } else { 0.0 }; // not shown until correctly sized
+        let width = self.cfg.width;
+        // usable desktop (without the taskbar) in egui points
+        let ppp = ctx.pixels_per_point().max(0.1);
+        let screen = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1280.0, 800.0));
+        let home = if self.cfg.pos_x == -1.0 { win::rect() } else {
+            let (x, y) = ((self.cfg.pos_x * ppp) as i32, (self.cfg.pos_y * ppp) as i32);
+            Some(win::Area { l: x, t: y, r: x + (width * ppp) as i32, b: y + 40 })
+        };
+        let work = home.and_then(win::work_area)
+            .map(|a| Rect::from_min_max(Pos2::new(a.l as f32 / ppp, a.t as f32 / ppp), Pos2::new(a.r as f32 / ppp, a.b as f32 / ppp)))
+            .unwrap_or_else(|| Rect::from_min_size(Pos2::ZERO, screen));
 
         // settings close the instant the mouse leaves the widget
         // (kept open only while recording a shortcut, typing in a focused field, or choosing a picture)
@@ -1256,18 +1379,8 @@ impl TodoApp {
         if !self.show_settings { self.uninstall_step = 0; self.set_prev = false; }
 
         // actions collected while drawing, applied afterwards
-        let mut act_toggle: Option<usize> = None;
-        let mut act_open: Option<usize> = None;
-        let mut act_remove: Option<usize> = None;
-        let mut act_add_sub: Option<usize> = None;
-        let mut new_hover: Option<u64> = None;
-        let mut act_sub_toggle: Option<(usize, usize)> = None;
-        let mut act_sub_remove: Option<(usize, usize)> = None;
-        let mut act_start_edit: Option<(u64, Option<u64>)> = None;
-        let mut edit_ev = Ev::None;
-        let mut sub_ev = Ev::None;
+        let mut draw = Draw { acts: vec![], hover: None, edit_ev: Ev::None, sub_ev: Ev::None, accent, pal, now_ms };
         let mut add_ev = Ev::None;
-        let mut act_hide: Option<u64> = None; // task / subtask id whose text hide-state toggles
         let mut act_quit = false;
         let mut act_uninstall: Option<bool> = None; // Some(delete_data) for the portable copy
         let mut act_uninstall_installed = false;
@@ -1280,34 +1393,38 @@ impl TodoApp {
                 ui.style_mut().interaction.selectable_labels = false;
                 let panel = ui.max_rect();
 
-                // drag from anywhere on the card
-                let bg = ui.interact(panel, ui.id().with("bg"), Sense::drag());
-                if bg.drag_started() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-
                 let use_img = self.cfg.bg_mode == 2 && self.bg_tex.is_some();
                 let base = if self.cfg.bg_mode == 1 {
                     Color32::from_rgb(self.cfg.bg_color[0], self.cfg.bg_color[1], self.cfg.bg_color[2])
                 } else { Color32::WHITE };
+                let alpha = if self.cfg.compat { 255 } else { self.cfg.alpha };
                 let card = if use_img {
                     Color32::TRANSPARENT
                 } else {
-                    Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), self.cfg.alpha)
+                    Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha)
                 };
                 let mut sa_h = 0.0_f32; // visible height of the task list as drawn this frame
-                let mut view_h_full = 0.0_f32; // height with the opening subtasks fully revealed
-                let mut collapse_any = false;
                 let mut view_h = 0.0_f32; // height the task list WANTS (independent of the current window size)
                 let img_slot = ui.painter().add(egui::Shape::Noop);
+                // laid out in a very tall area: the card's size never depends on the current window size
+                let mut tall = ui.new_child(egui::UiBuilder::new().id_salt("card")
+                    .max_rect(Rect::from_min_size(panel.min, Vec2::new(width, 100_000.0))));
                 let fr = egui::Frame::none()
                     .fill(card)
                     .stroke(Stroke::new(1.0_f32, pal.line))
                     .rounding(14.0)
                     .inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 10.0, bottom: 10.0 })
-                    .show(ui, |ui| {
+                    .show(&mut tall, |ui| {
                         ui.set_min_width(ui.available_width());
-                        let mon_y = ctx.input(|i| i.viewport().monitor_size).map_or(800.0, |m| m.y);
+                        // drag from anywhere on the card: registered inside it and before its contents,
+                        // so it is above the backgrounds and below every button
+                        let card_rect = Rect::from_min_size(panel.min, Vec2::new(width, self.card_h));
+                        if ui.interact(card_rect, egui::Id::new("card_drag"), Sense::drag()).drag_started_by(egui::PointerButton::Primary) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                            self.release_drag = true;
+                            ctx.request_repaint();
+                        }
+                        let mon_y = work.height();
                         if (mon_y - self.last_mon_y).abs() > 0.5 { self.last_mon_y = mon_y; ctx.request_repaint(); }
 
                         // ---- settings ----
@@ -1331,6 +1448,14 @@ impl TodoApp {
                                     let mut pct = self.cfg.alpha as f32 / 255.0 * 100.0;
                                     if ui.add(egui::Slider::new(&mut pct, 15.0..=100.0).suffix("%")).changed() {
                                         self.cfg.alpha = (pct * 2.55) as u8;
+                                        self.needs_save = true;
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.label(egui::RichText::new("Width").size(12.0).color(pal.muted));
+                                    let wr = ui.add(egui::Slider::new(&mut self.width_edit, MIN_W..=MAX_W).step_by(10.0).suffix(" px"));
+                                    // applied on release, so the slider does not move under the pointer
+                                    if wr.drag_stopped() || (wr.changed() && !wr.dragged()) {
+                                        self.cfg.width = self.width_edit;
                                         self.needs_save = true;
                                     }
                                     ui.add_space(4.0);
@@ -1432,6 +1557,14 @@ impl TodoApp {
                                         self.needs_save = true;
                                     }
 
+                                    if ui.checkbox(&mut self.cfg.slide, "Slide animation").changed() { self.needs_save = true; }
+                                    if ui.checkbox(&mut self.cfg.compat, "Compatibility mode (no transparency)").changed() { self.needs_save = true; }
+                                    if !self.cfg.compat && win::remote_session() {
+                                        ui.label(egui::RichText::new("Remote desktop detected: compatibility mode is recommended.").size(11.0).color(accent));
+                                    }
+                                    if ui.checkbox(&mut self.cfg.timer_sound, "Sound when a countdown ends").changed() { self.needs_save = true; }
+                                    if ui.checkbox(&mut self.cfg.timer_marks_done, "Mark task done when countdown ends").changed() { self.needs_save = true; }
+
                                     // ---- about / feedback / quit / uninstall / share ----
                                     ui.add_space(6.0);
                                     ui.separator();
@@ -1496,9 +1629,14 @@ impl TodoApp {
                             ui.add_space(8.0);
                         }
 
+                        if let Some(note) = self.notice.clone() {
+                            let r = ui.add(egui::Label::new(egui::RichText::new(format!("{note}  (click to dismiss)")).size(11.0).color(accent)).sense(Sense::click()));
+                            if r.clicked() { self.notice = None; }
+                        }
+
                         // ---- tasks (start right at the top) ----
-                        // as tall as the screen allows (minus margins and a taskbar allowance); beyond that it scrolls
-                        let cap = if self.show_settings { 140.0 } else { (mon_y - 2.0 * self.cfg.margin - 60.0 - self.chrome_h).max(120.0) };
+                        // as tall as the work area allows; beyond that it scrolls
+                        let cap = if self.show_settings { 140.0 } else { (mon_y - 2.0 * self.cfg.margin - self.chrome_h).max(120.0) };
                         // the "new task" input row sits below the tasks: it only counts towards the height while it is open
                         let show_input = self.adding_task || (self.cfg.tasks.is_empty() && !self.add_dismissed);
                         let add_t = ctx.animate_bool_with_time(egui::Id::new("add_t"), show_input, 0.16);
@@ -1508,8 +1646,6 @@ impl TodoApp {
                         self.add_prev = show_input;
                         self.last_n = n_tasks;
                         let mut tasks_h = 0.0_f32; // height of the task rows only (set while drawing them)
-                        let mut grow_h = 0.0_f32;  // height still to be revealed by opening subtasks
-                        let mut collapsing = false;
                         // egui's own scrollbar is hidden: left_bar draws a fixed one in the card's left margin
                         let y_sa = ui.cursor().top();
                         // The list is sized by the height it wants (measured last frame), NOT by the window: the window
@@ -1527,205 +1663,22 @@ impl TodoApp {
                         else if let Some(o) = self.task_bar_off { sa = sa.vertical_scroll_offset(o); }
                         let out = sa.show(ui, |ui| {
                                 let top0 = ui.cursor().top();
-                                let mut last_ease = 0.0_f32; // how far the last task's subtasks are revealed (0..1)
-                                let ptr_y = ctx.input(|i| i.pointer.interact_pos()).map(|p| p.y);
                                 if self.drag.is_some() {
                                     ctx.request_repaint();
-                                    if let Some(py) = ptr_y { // scroll while dragging near the top / bottom edge
-                                        let clip = ui.clip_rect();
+                                    if let Some(py) = ctx.input(|i| i.pointer.interact_pos()).map(|p| p.y) {
+                                        let clip = ui.clip_rect(); // scroll while dragging near the top / bottom edge
                                         if py < clip.top() + 18.0 { ui.scroll_with_delta(Vec2::new(0.0, 10.0)); }
                                         else if py > clip.bottom() - 18.0 { ui.scroll_with_delta(Vec2::new(0.0, -10.0)); }
                                     }
                                 }
-                                let sub_drag_task = match self.drag { Some(Drag::Sub(t, _)) => Some(t), _ => None };
-                                let mut blocks: Vec<Rect> = Vec::new();     // one per task (row + its subtasks)
-                                let mut sub_blocks: Vec<Rect> = Vec::new(); // subtask rows of the task whose subtask is dragged
-                                for i in 0..self.cfg.tasks.len() {
-                                    let block_top = ui.cursor().top();
-                                    let (tid, done, open, text, nsubs, ndone) = {
-                                        let t = &self.cfg.tasks[i];
-                                        (t.id, t.done, t.open, t.text.clone(), t.subs.len(), t.subs.iter().filter(|x| x.done).count())
-                                    };
-                                    let done_t = ctx.animate_bool_with_time(egui::Id::new(("done", tid)), done, 0.18);
-                                    let open_t = ctx.animate_bool_with_time(egui::Id::new(("open", tid)), open, 0.16);
-                                    last_ease = 0.0;
-                                    let hid_t = ctx.animate_bool_with_time(egui::Id::new(("hid", tid)), self.cfg.hidden.contains(&tid), 0.15);
-                                    let editing_this = self.editing == Some((tid, None));
-                                    let row_hv = ctx.animate_bool_with_time(egui::Id::new(("rowhv", tid)), self.hover_row == Some(tid), 0.1);
-                                    let dragging_this = self.drag == Some(Drag::Task(tid));
-                                    let base_op = ui.opacity();
-                                    if dragging_this { ui.set_opacity(base_op * 0.4); }
-                                    let row = ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        // done tasks stay in the list; click the circle again to undo
-                                        if round_check(ui, accent, done_t, pal, 20.0).clicked() { act_toggle = Some(i); }
-                                        let reserve = 82.0 + if nsubs > 0 { 14.0 } else { 0.0 };
-                                        let avail = (ui.available_width() - reserve).max(40.0);
-                                        ui.scope(|ui| {
-                                            ui.set_max_width(avail);
-                                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                                            if editing_this {
-                                                edit_ev = edit_field(ui, &mut self.edit_buf, egui::Id::new(("edit", tid)), avail, &mut self.focus_edit);
-                                            } else {
-                                                let col = mix(pal.ink, pal.faint, done_t);
-                                                // hidden text keeps its exact size (just invisible), so the row never changes
-                                                let mut txt = egui::RichText::new(&text).size(14.0).color(col.gamma_multiply(1.0 - hid_t));
-                                                if done { txt = txt.strikethrough(); }
-                                                let r = ui.add(egui::Label::new(txt));
-                                                if hid_t > 0.01 { eye_icon(ui.painter(), Pos2::new(r.rect.left() + 9.0, r.rect.top() + 9.0), 1.0 - hid_t, pal.faint.gamma_multiply(hid_t)); }
-                                                let hit = Rect::from_min_size(r.rect.min, Vec2::new(r.rect.width().max(24.0), r.rect.height().max(18.0)));
-                                                let rc = ui.interact(hit, egui::Id::new(("txt", tid)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                                                if rc.double_clicked() { act_start_edit = Some((tid, None)); act_hide = Some(tid); } // 2nd click of a double click: undo the 1st click's toggle
-                                                else if rc.clicked() { self.show_settings = false; act_hide = Some(tid); }
-                                            }
-                                        });
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.add_space(14.0); // keeps the corner free for the settings icon
-                                            if x_button(ui, pal, 18.0).clicked() { act_remove = Some(i); }
-                                            if nsubs > 0 {
-                                                if arrow_button(ui, accent, pal, open_t, Some((ndone, nsubs))).clicked() { act_open = Some(i); }
-                                            } else if plus_button(ui, accent, pal, row_hv).clicked() {
-                                                act_add_sub = Some(i); // first subtask: the arrow appears once it exists
-                                            }
-                                        });
-                                    });
-                                    // drag handle, left of the checkbox
-                                    let hc = Pos2::new(row.response.rect.left() - 4.5, row.response.rect.center().y);
-                                    let grip = drag_handle(ui, egui::Id::new(("grip", tid)), hc, row_hv, dragging_this, accent, pal);
-                                    if grip.drag_started() { self.drag = Some(Drag::Task(tid)); self.drop_to = None; }
-                                    if self.visible && ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| Rect::from_min_max(row.response.rect.min - Vec2::new(14.0, 2.0), row.response.rect.max + Vec2::new(0.0, 2.0)).contains(p)) {
-                                        new_hover = Some(tid);
-                                    }
-                                    ui.add_space(3.0);
-
-                                    if open || open_t > 0.001 {
-                                        // subtasks: laid out in their own area, then revealed by height (clipped + faded)
-                                        let animating = !open || open_t < 0.999;
-                                        let w = ui.available_width();
-                                        let start = ui.cursor().min;
-                                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(start, Vec2::new(w, 10_000.0))).layout(egui::Layout::top_down(egui::Align::Min)));
-                                        // the clip must be set before drawing, so the reveal uses the height measured on the previous frame
-                                        let body_id = egui::Id::new(("subh", tid));
-                                        let last_full: f32 = ctx.data(|d| d.get_temp(body_id)).unwrap_or(0.0);
-                                        let eased = open_t * open_t * (3.0 - 2.0 * open_t);
-                                        last_ease = eased;
-                                        if animating { // the margin on the left keeps the drag handles visible
-                                            child.set_clip_rect(Rect::from_min_max(Pos2::new(start.x - 14.0, start.y), Pos2::new(start.x + w, start.y + last_full * eased)).intersect(ui.clip_rect()));
-                                        }
-                                        let parent_op = ui.opacity();
-                                        let mut body_op = parent_op;
-                                        if animating { body_op = parent_op * open_t; }
-                                        child.set_opacity(body_op);
-                                        for j in 0..nsubs {
-                                            let (sid, sdone, stext) = {
-                                                let x = &self.cfg.tasks[i].subs[j];
-                                                (x.id, x.done, x.text.clone())
-                                            };
-                                            let ui = &mut child;
-                                            let sd_t = ctx.animate_bool_with_time(egui::Id::new(("sdone", sid)), sdone, 0.18);
-                                            let shid_t = ctx.animate_bool_with_time(egui::Id::new(("shid", sid)), self.cfg.hidden.contains(&sid), 0.15);
-                                            let editing_sub = self.editing == Some((tid, Some(sid)));
-                                            let sdrag = self.drag == Some(Drag::Sub(tid, sid));
-                                            if sdrag { ui.set_opacity(body_op * 0.4); }
-                                            let srow = ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 8.0;
-                                                ui.add_space(26.0);
-                                                if round_check(ui, accent, sd_t, pal, 16.0).clicked() { act_sub_toggle = Some((i, j)); }
-                                                let avail = (ui.available_width() - 56.0).max(40.0);
-                                                ui.scope(|ui| {
-                                                    ui.set_max_width(avail);
-                                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                                                    if editing_sub {
-                                                        edit_ev = edit_field(ui, &mut self.edit_buf, egui::Id::new(("sedit", sid)), avail, &mut self.focus_edit);
-                                                    } else {
-                                                        let col = mix(pal.ink, pal.faint, sd_t);
-                                                        let mut txt = egui::RichText::new(&stext).size(13.0).color(col.gamma_multiply(1.0 - shid_t));
-                                                        if sdone { txt = txt.strikethrough(); }
-                                                        let r = ui.add(egui::Label::new(txt));
-                                                        if shid_t > 0.01 { eye_icon(ui.painter(), Pos2::new(r.rect.left() + 9.0, r.rect.top() + 8.5), 1.0 - shid_t, pal.faint.gamma_multiply(shid_t)); }
-                                                        let hit = Rect::from_min_size(r.rect.min, Vec2::new(r.rect.width().max(24.0), r.rect.height().max(16.0)));
-                                                        let rc = ui.interact(hit, egui::Id::new(("stxt", sid)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                                                        if rc.double_clicked() { act_start_edit = Some((tid, Some(sid))); act_hide = Some(sid); }
-                                                        else if rc.clicked() { act_hide = Some(sid); }
-                                                    }
-                                                });
-                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                    ui.add_space(14.0);
-                                                    if x_button(ui, pal, 16.0).clicked() { act_sub_remove = Some((i, j)); }
-                                                });
-                                            });
-                                            let srect = srow.response.rect;
-                                            let s_hv = if ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| self.visible && srect.expand2(Vec2::new(0.0, 1.0)).contains(p)) { 1.0 } else { 0.0 };
-                                            let sgrip = drag_handle(ui, egui::Id::new(("sgrip", sid)), Pos2::new(srect.left() + 26.0 - 5.5, srect.center().y), s_hv, sdrag, accent, pal);
-                                            if sgrip.drag_started() { self.drag = Some(Drag::Sub(tid, sid)); self.drop_to = None; }
-                                            if sdrag { ui.set_opacity(body_op); }
-                                            if sub_drag_task == Some(tid) { sub_blocks.push(srect.expand2(Vec2::new(0.0, 1.0))); }
-                                            ui.add_space(2.0);
-                                        }
-                                        // add a subtask right here
-                                        child.horizontal(|ui| {
-                                            ui.add_space(26.0);
-                                            if self.adding_sub == Some(tid) {
-                                                sub_ev = input_row(ui, &mut self.sub_buf, "sub_add", "New subtask", &mut self.focus_sub);
-                                            } else if plus_link(ui, "Add subtask", 12.0, accent, pal).clicked() {
-                                                self.adding_sub = Some(tid);
-                                                self.focus_sub = true;
-                                            }
-                                        });
-                                        child.add_space(4.0);
-                                        let full_h = child.min_rect().height();
-                                        ctx.data_mut(|d| d.insert_temp(body_id, full_h));
-                                        if open { grow_h += (full_h - if animating { last_full * eased } else { full_h }).max(0.0); } else { collapsing = true; }
-                                        // the gap that follows the area fades in with it, so nothing snaps by 3 px at the start / end
-                                        let gap = ui.spacing().item_spacing.y;
-                                        ui.spacing_mut().item_spacing.y = gap * eased;
-                                        ui.allocate_space(Vec2::new(w, if animating { last_full * eased } else { full_h }));
-                                        ui.spacing_mut().item_spacing.y = gap;
-                                        // that gap grows with the reveal too: count what is still to come, so the wanted window height is constant
-                                        if open && animating && i + 1 < n_tasks { grow_h += gap * (1.0 - eased); }
-                                    }
-                                    if dragging_this { ui.set_opacity(base_op); }
-                                    blocks.push(Rect::from_min_max(Pos2::new(row.response.rect.left(), block_top), Pos2::new(row.response.rect.left() + ui.available_width().max(row.response.rect.width()), ui.cursor().top())));
-                                }
+                                // the tree is taken out while drawing, so drawing can borrow the rest of the app
+                                let tree = std::mem::take(&mut self.cfg.tasks);
+                                let last_ease = self.draw_list(ui, ctx, &tree, 0, &mut draw);
+                                self.cfg.tasks = tree;
                                 if self.drag.is_some() { ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical); }
                                 { // rows only, without the gap that follows the last row
                                     let sp = ui.spacing().item_spacing.y;
                                     tasks_h = (ui.cursor().top() - top0 - 2.0 * sp - sp * last_ease).max(0.0);
-                                }
-
-                                // drop position + indicator while a task is dragged
-                                if let Some(Drag::Task(did)) = self.drag {
-                                    self.drop_to = None;
-                                    let from = self.cfg.tasks.iter().position(|t| t.id == did);
-                                    if let (Some(py), Some(from), false) = (ptr_y, from, blocks.is_empty()) {
-                                        let ins = blocks.iter().filter(|b| b.center().y < py).count(); // slot 0..=n
-                                        if ins != from && ins != from + 1 {
-                                            let y = if ins < blocks.len() { blocks[ins].top() - 1.5 } else { blocks[blocks.len() - 1].bottom() };
-                                            ui.painter().line_segment([Pos2::new(blocks[0].left(), y), Pos2::new(blocks[0].right(), y)], Stroke::new(2.0_f32, accent));
-                                        }
-                                        self.drop_to = Some(if ins > from { ins - 1 } else { ins });
-                                        let r = Rect::from_center_size(Pos2::new(blocks[0].center().x, py), Vec2::new(blocks[0].width() - 8.0, 26.0));
-                                        paint_ghost(ctx, &self.cfg.tasks[from].text, r, accent, pal);
-                                    }
-                                }
-                                // ... and while a subtask is dragged (only inside its own parent)
-                                if let Some(Drag::Sub(dt, ds)) = self.drag {
-                                    self.drop_to = None;
-                                    let found = self.cfg.tasks.iter().find(|t| t.id == dt).and_then(|t| t.subs.iter().position(|x| x.id == ds).map(|k| (k, t.subs.len())));
-                                    if let (Some(py), Some((from, n))) = (ptr_y, found) {
-                                        if sub_blocks.len() == n && n > 0 {
-                                            let ins = sub_blocks.iter().filter(|b| b.center().y < py).count();
-                                            let (x0, x1) = (sub_blocks[0].left() + 26.0, sub_blocks[0].right());
-                                            if ins != from && ins != from + 1 {
-                                                let y = if ins < n { sub_blocks[ins].top() - 1.0 } else { sub_blocks[n - 1].bottom() + 1.0 };
-                                                ui.painter().line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(2.0_f32, accent));
-                                            }
-                                            self.drop_to = Some(if ins > from { ins - 1 } else { ins });
-                                            let txt = self.cfg.tasks.iter().find(|t| t.id == dt).map_or(String::new(), |t| t.subs[from].text.clone());
-                                            let r = Rect::from_center_size(Pos2::new((x0 + x1) / 2.0, py.clamp(sub_blocks[0].top(), sub_blocks[n - 1].bottom())), Vec2::new(x1 - x0 - 8.0, 24.0));
-                                            paint_ghost(ctx, &txt, r, accent, pal);
-                                        }
-                                    }
                                 }
 
                                 // quick add, straight on the widget (no Settings needed)
@@ -1753,13 +1706,9 @@ impl TodoApp {
                         let normal = if self.cfg.tasks.is_empty() { full } else { tasks_h.min(full) };
                         let target = normal + (full - normal).max(0.0) * add_t;
                         view_h = target.min(cap);
+                        if (self.sa_want - view_h).abs() > 0.5 { ctx.request_repaint(); }
                         self.sa_want = view_h;
                         self.sa_want_cfg = self.show_settings;
-                        // the window goes straight to the height with the input row open (the card still grows smoothly inside it),
-                        // instead of following add_t pixel by pixel with a resize every frame
-                        let target_full = normal + (full - normal).max(0.0) * if show_input { 1.0 } else { add_t };
-                        view_h_full = (target_full + grow_h).min(cap);
-                        collapse_any = collapsing;
                         // the scrollbar only exists when the content really exceeds the screen
                         self.task_bar_off = if target > cap + 1.0 { left_bar(ui, &out, "task_bar", 7.0, accent, pal) } else { None };
                         // peeked at the hidden "Add task" row with the wheel and left the widget: back to the top
@@ -1769,23 +1718,14 @@ impl TodoApp {
                         }
                     });
                 let chrome = (fr.response.rect.height() - sa_h).max(0.0);
-                self.card_h = chrome + view_h_full; // the height the card is heading to (stable while animating)
-                // The window itself is resized once, not on every animation frame: it opens straight to the final
-                // height and, when collapsing, stays until the card has finished shrinking (the rest is transparent).
-                // The window only GROWS at once; it SHRINKS only after the content has been still for a moment. A resize in the
-                // same frame in which the content changes makes Windows show a stretched / shifted copy of the old frame.
-                let mut win = chrome + view_h_full;
-                if (win - self.win_prev).abs() > 0.5 || collapse_any { self.win_moved = now; }
-                self.win_prev = win;
-                if win >= self.hold_h || now - self.win_moved >= 0.15 { self.hold_h = win; }
-                else { ctx.request_repaint_after(Duration::from_millis(160)); }
-                win = self.hold_h;
-                self.want_h = win;
+                // exactly what was painted this frame, so the clip never cuts a half-updated card
+                self.card_h = fr.response.rect.height();
+                self.want_h = self.card_h;
                 if !self.show_settings && sa_h > 0.0 { self.chrome_h = chrome; }
                 self.measured = true;
                 if use_img {
                     if let Some(t) = &self.bg_tex {
-                        let a = (self.cfg.alpha as f32 * fade) as u8;
+                        let a = (alpha as f32 * fade) as u8;
                         let veil = if pal.dark { Color32::from_rgba_unmultiplied(0, 0, 0, 105) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 120) };
                         ui.painter().set(img_slot, bg_image_shape(fr.response.rect, t.id(), self.bg_aspect, a, veil));
                     }
@@ -1793,7 +1733,7 @@ impl TodoApp {
 
                 // settings icon: top-right corner, only while hovering
                 if hovered || self.show_settings {
-                    let r = Rect::from_min_size(Pos2::new(panel.right() - 28.0, panel.top() + 6.0), Vec2::splat(22.0));
+                    let r = Rect::from_min_size(Pos2::new(panel.left() + width - 28.0, panel.top() + 6.0), Vec2::splat(22.0));
                     if gear_at(ui, r, self.show_settings, accent, pal).clicked() {
                         self.show_settings = !self.show_settings;
                         if !self.show_settings && self.recording {
@@ -1804,71 +1744,9 @@ impl TodoApp {
             });
 
         // ---- apply what happened in the UI ----
-        if let Some(i) = act_toggle {
-            if let Some(t) = self.cfg.tasks.get_mut(i) {
-                if t.subs.is_empty() {
-                    t.done = !t.done;
-                } else {
-                    // a parent's checkbox sets all of its subtasks (its own state always follows them)
-                    let d = !t.done;
-                    for x in t.subs.iter_mut() { x.done = d; }
-                    sync_parent(t);
-                }
-                self.needs_save = true;
-            }
-        }
-        if let Some(i) = act_open {
-            if let Some(t) = self.cfg.tasks.get_mut(i) {
-                t.open = !t.open;
-                if t.open && t.subs.is_empty() {
-                    self.adding_sub = Some(t.id); // nothing to show yet: go straight to typing
-                    self.focus_sub = true;
-                }
-            }
-        }
-        if let Some(i) = act_add_sub {
-            if let Some(t) = self.cfg.tasks.get_mut(i) { t.open = true; self.adding_sub = Some(t.id); self.focus_sub = true; }
-        }
-        if new_hover != self.hover_row { self.hover_row = new_hover; ctx.request_repaint(); }
-        if let Some((i, j)) = act_sub_toggle {
-            if let Some(t) = self.cfg.tasks.get_mut(i) {
-                if let Some(x) = t.subs.get_mut(j) { x.done = !x.done; sync_parent(t); self.needs_save = true; }
-            }
-        }
-        if let Some(id) = act_hide {
-            if let Some(k) = self.cfg.hidden.iter().position(|x| *x == id) { self.cfg.hidden.remove(k); } else { self.cfg.hidden.push(id); }
-            self.needs_save = true;
-        }
-        if let Some((i, j)) = act_sub_remove {
-            if let Some(t) = self.cfg.tasks.get_mut(i) {
-                if j < t.subs.len() {
-                    let sid = t.subs[j].id;
-                    t.subs.remove(j);
-                    sync_parent(t);
-                    self.cfg.hidden.retain(|x| *x != sid);
-                    self.needs_save = true;
-                }
-            }
-        }
-        if let Some(i) = act_remove {
-            if i < self.cfg.tasks.len() {
-                let id = self.cfg.tasks[i].id;
-                let gone: Vec<u64> = std::iter::once(id).chain(self.cfg.tasks[i].subs.iter().map(|x| x.id)).collect();
-                self.cfg.hidden.retain(|x| !gone.contains(x));
-                self.cfg.tasks.remove(i);
-                if self.editing.map_or(false, |e| e.0 == id) { self.editing = None; }
-                if self.adding_sub == Some(id) { self.adding_sub = None; }
-                self.needs_save = true;
-            }
-        }
-        if let Some((tid, sid)) = act_start_edit {
-            let txt = self.cfg.tasks.iter().find(|t| t.id == tid).and_then(|t| match sid {
-                None => Some(t.text.clone()),
-                Some(sid) => t.subs.iter().find(|x| x.id == sid).map(|x| x.text.clone()),
-            });
-            if let Some(txt) = txt { self.edit_buf = txt; self.editing = Some((tid, sid)); self.focus_edit = true; }
-        }
-        match edit_ev {
+        if draw.hover != self.hover_row { self.hover_row = draw.hover; ctx.request_repaint(); }
+        for act in draw.acts.drain(..) { self.apply(act, now_ms); }
+        match draw.edit_ev {
             Ev::Enter | Ev::Blur => self.finish_edit(true),
             Ev::Esc => self.finish_edit(false),
             Ev::None => {}
@@ -1878,11 +1756,11 @@ impl TodoApp {
             Ev::Esc | Ev::Blur => { self.adding_task = false; self.add_dismissed = true; self.new_task.clear(); }
             Ev::None => {}
         }
-        match sub_ev {
+        match draw.sub_ev {
             Ev::Enter => { if let Some(tid) = self.adding_sub { self.add_sub(tid); self.focus_sub = true; } }
             Ev::Esc | Ev::Blur => {
                 if let Some(tid) = self.adding_sub {
-                    if let Some(t) = self.cfg.tasks.iter_mut().find(|x| x.id == tid) { if t.subs.is_empty() { t.open = false; } }
+                    if let Some(t) = model::find_mut(&mut self.cfg.tasks, tid) { if t.subs.is_empty() { t.open = false; } }
                 }
                 self.adding_sub = None;
                 self.sub_buf.clear();
@@ -1906,93 +1784,86 @@ impl TodoApp {
             std::process::exit(0); // exit without saving, so deleted data is not recreated
         }
 
-        // ---- freely position the widget; preserve its exact screen coordinates ----
-        let mon = ctx.input(|i| i.viewport().monitor_size);
+        // ---- size, position, slide and clipping ----
         let inner = ctx.input(|i| i.viewport().inner_rect);
-        if let (Some(mon), Some(inner)) = (mon, inner) {
-            // The window grows with some spare (transparent) room and shrinks only after the pointer has left the card:
-            // adding / removing tasks while you work with the widget then never resizes the window, so nothing can jump.
-            let max_h = (mon.y - 2.0 * self.cfg.margin).max(120.0);
-            let need = self.want_h.clamp(36.0, max_h);
-            let over_card = self.visible && ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| p.y <= self.card_h + 8.0);
-            if over_card { self.unhov_since = 0.0; } else if self.unhov_since == 0.0 { self.unhov_since = now.max(0.001); }
-            let away = self.unhov_since > 0.0 && now - self.unhov_since >= 0.4;
-            if self.win_h < 1.0 || !self.ready { self.win_h = need; }
-            else if need > self.win_h + 0.5 { self.win_h = (need + 90.0).min(max_h).max(need); }
-            else if self.win_h > need + 0.5 && away { self.win_h = need; }
-            else if self.win_h > need + 0.5 { ctx.request_repaint_after(Duration::from_millis(450)); }
-            let h = self.win_h;
-            if (inner.height() - h).abs() > 1.0 || (inner.width() - W).abs() > 1.0 {
-                // send the size once per change; only repeat it if the window still has not followed after a while
+        if let Some(inner) = inner {
+            let m = self.cfg.margin;
+            let need = self.want_h.clamp(36.0, (work.height() - 2.0 * m).max(120.0));
+            // The window keeps one height and is clipped (painting and clicks) to the card, so it is
+            // not resized while content animates: that resize is what showed stretched, half-drawn frames.
+            let tall = if have_window { work.height().max(need) } else { need };
+            if (inner.height() - tall).abs() > 1.0 || (inner.width() - width).abs() > 1.0 {
                 self.sent_n = self.sent_n.saturating_add(1);
-                if (self.sent_h - h).abs() > 0.5 || self.sent_n > 12 {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(W, h)));
-                    self.sent_h = h;
-                    self.sent_n = 0;
+                let changed = (self.sent_h - tall).abs() > 0.5 || (self.sent_w - width).abs() > 0.5;
+                if changed || self.sent_n == 13 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(width, tall)));
+                    self.sent_h = tall;
+                    self.sent_w = width;
+                    if changed { self.sent_n = 0; }
                     self.settle_until = now + 0.4;
                 }
-                ctx.request_repaint(); // measure again right after the window changed
+                if self.sent_n < 30 { ctx.request_repaint(); } // never spin if Windows refuses a size
                 self.stable = 0;
             } else {
+                self.sent_n = 0;
                 self.stable = self.stable.saturating_add(1);
             }
             if !self.ready && self.stable >= 2 && self.expected.is_some() { self.ready = true; }
-            let m = self.cfg.margin;
-            let (max_x, max_y) = ((mon.x - W - m).max(0.0), (mon.y - self.card_h.clamp(36.0, h.max(36.0)) - m).max(0.0));
+
+            let lo = work.min + Vec2::splat(m);
+            let max_x = work.right() - width - m;
+            let max_y = work.bottom() - need - m;
+            let fit = |p: Pos2| Pos2::new(safe_clamp(p.x, lo.x, max_x), safe_clamp(p.y, lo.y, max_y));
             if self.expected.is_none() {
-                let x = if self.cfg.pos_x < 0.0 { mon.x - W - m } else { self.cfg.pos_x };
-                let y = self.cfg.pos_y.max(m);
-                let target = Pos2::new(safe_clamp(x, m, max_x), safe_clamp(y, m, max_y));
+                let x = if self.cfg.pos_x == -1.0 { max_x } else { self.cfg.pos_x };
+                let y = if self.cfg.pos_x == -1.0 { work.top() + self.cfg.pos_y.max(m) } else { self.cfg.pos_y };
+                let target = fit(Pos2::new(x, y));
+                self.cfg.pos_x = target.x;
+                self.cfg.pos_y = target.y;
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target));
                 self.expected = Some(target);
                 self.last_pos = target;
                 self.grace = now + 0.6;
-            } else if now > self.grace {
+            } else if self.slide_p >= 1.0 && now > self.grace {
                 let cur = inner.min;
+                let held = win::button_down();
+                if held && self.pos_dirty { ctx.request_repaint_after(Duration::from_millis(100)); } // only during a move
                 if (cur - self.last_pos).length() > 0.5 {
                     self.still = 0;
                     self.cfg.pos_x = cur.x;
                     self.cfg.pos_y = cur.y;
                     self.pos_dirty = true;
+                    ctx.request_repaint();
                 } else if self.still < 5 {
                     self.still += 1;
+                    ctx.request_repaint();
                 }
-                // Keep it within the usable monitor area, but do not snap it to corners.
-                let clamped = Pos2::new(safe_clamp(cur.x, m, max_x), safe_clamp(cur.y, m, max_y));
-                if (clamped - cur).length() > 1.0 {
+                let clamped = fit(cur);
+                if (clamped - cur).length() > 1.0 && !held {
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(clamped));
                     self.cfg.pos_x = clamped.x;
                     self.cfg.pos_y = clamped.y;
                     self.pos_dirty = true;
                 }
-                self.last_pos = clamped;
-                self.expected = Some(clamped);
-                // save the position once the widget stops moving (not on every dragged pixel)
-                if self.pos_dirty && self.still >= 5 {
+                self.last_pos = cur;
+                if self.pos_dirty && self.still >= 5 && !held {
                     self.pos_dirty = false;
                     self.needs_save = true;
                 }
             }
+
+            if have_window { self.place_window(ppp, work, need, eased); }
         }
 
         // drag & drop: released (or cancelled) -> apply the new order
-        if let Some(d) = self.drag {
+        if let Some(id) = self.drag {
             let released = !ctx.input(|i| i.pointer.any_down());
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || !self.visible {
                 self.drag = None;
                 self.drop_to = None;
             } else if released {
                 if let Some(to) = self.drop_to.take() {
-                    match d {
-                        Drag::Task(id) => {
-                            if let Some(from) = self.cfg.tasks.iter().position(|t| t.id == id) { move_item(&mut self.cfg.tasks, from, to); self.needs_save = true; }
-                        }
-                        Drag::Sub(tid, sid) => {
-                            if let Some(t) = self.cfg.tasks.iter_mut().find(|t| t.id == tid) {
-                                if let Some(from) = t.subs.iter().position(|x| x.id == sid) { move_item(&mut t.subs, from, to); self.needs_save = true; }
-                            }
-                        }
-                    }
+                    if model::move_sibling(&mut self.cfg.tasks, id, to) { self.needs_save = true; }
                 }
                 self.drag = None;
             }
@@ -2017,24 +1888,76 @@ impl TodoApp {
             save_config(&self.cfg);
             self.needs_save = false;
         }
-        // Input events, animations and the keyboard hook wake the app by themselves, so the
-        // timer below is only a slow safety net (and a quicker tick while recording a shortcut).
-        let ms = if self.recording { 150 } else if self.visible { 600 } else { 2000 };
-        ctx.request_repaint_after(Duration::from_millis(ms));
+        self.alarm.set(model::next_deadline(&self.cfg.tasks));
+        // Event driven: while idle nothing repaints. A visible running timer asks for its next second.
+        if self.visible && model::any_running(&self.cfg.tasks) {
+            ctx.request_repaint_after(Duration::from_millis(1000 - model::now_ms() % 1000 + 5));
+        }
+        if self.recording { ctx.request_repaint_after(Duration::from_millis(150)); }
+    }
+
+    /// Slides towards the nearest screen edge, clips to the card and really hides the window at the end.
+    fn place_window(&mut self, ppp: f32, work: Rect, card_h: f32, eased: f32) {
+        let Some(now_rect) = win::rect() else { return };
+        let px = |v: f32| (v * ppp).round() as i32;
+        let (w, h) = (px(self.cfg.width), px(card_h));
+        let area = win::Area { l: px(work.left()), t: px(work.top()), r: px(work.right()), b: px(work.bottom()) };
+        let home = (px(self.cfg.pos_x), px(self.cfg.pos_y));
+        let mut at = (now_rect.l, now_rect.t);
+        if self.slide_p < 1.0 {
+            self.sliding = true;
+            // (gap to the edge, direction)
+            let edges = [
+                (home.0 - area.l, (-1, 0)), (area.r - home.0 - w, (1, 0)),
+                (home.1 - area.t, (0, -1)), (area.b - home.1 - h, (0, 1)),
+            ];
+            let (gap, dir) = *edges.iter().min_by_key(|e| e.0).unwrap();
+            let dist = ((gap + if dir.0 != 0 { w } else { h }) as f32 * (1.0 - eased)) as i32;
+            at = (home.0 + dir.0 * dist, home.1 + dir.1 * dist);
+            win::move_to(at.0, at.1);
+            self.grace = self.now_t + 0.3;
+            self.last_pos = Pos2::new(self.cfg.pos_x, self.cfg.pos_y);
+        } else if self.sliding {
+            self.sliding = false;
+            at = home; // last frame of the slide-in
+            win::move_to(at.0, at.1);
+        }
+        // never draw outside the card, and never onto a neighbouring monitor while sliding
+        let limit = if self.slide_p < 1.0 {
+            win::Area { l: area.l - at.0, t: area.t - at.1, r: area.r - at.0, b: area.b - at.1 }
+        } else {
+            win::Area { l: 0, t: 0, r: w + 1, b: h + 1 }
+        };
+        let shown = self.ready && self.slide_p > 0.0;
+        let clip = if shown { (w, h, px(28.0), limit) } else { (0, 0, 0, limit) };
+        if clip != self.clip_last {
+            win::clip(clip.0, clip.1, clip.2, clip.3);
+            self.clip_last = clip;
+        }
+        if !self.visible && self.slide_p <= 0.0 && self.ready {
+            // hold the lock so a shortcut pressed right now cannot be lost
+            if let Ok(s) = self.shared.lock() {
+                if !(s.toggle || s.show || s.due) {
+                    win::hide();
+                    win::move_to(home.0, home.1); // hidden: put it back where it belongs
+                }
+            }
+        }
     }
 }
 
 fn main() -> eframe::Result<()> {
     if single::already_running() { return Ok(()); }
     SHOW_EV.store(single::create_show_event(), Ordering::Relaxed);
-    let cfg = load_config();
+    let (cfg, notice) = load_from(&config_path());
     let start_hidden = std::env::args().any(|a| a == "--hidden");
     set_autostart(cfg.autostart);
 
     let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([W, 140.0])
+        .with_title("my-todo-widget")
+        .with_inner_size([cfg.width, 140.0])
         .with_decorations(false)
-        .with_transparent(true)
+        .with_transparent(!cfg.compat)
         .with_always_on_top()
         .with_resizable(false)
         .with_taskbar(false);
@@ -2042,225 +1965,13 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "my-todo-widget",
         eframe::NativeOptions { viewport, ..Default::default() },
-        Box::new(move |cc| Ok(Box::new(TodoApp::new(cc, cfg, start_hidden)))),
+        Box::new(move |cc| {
+            let mut app = TodoApp::new(cc, cfg, start_hidden);
+            app.notice = notice;
+            Ok(Box::new(app))
+        }),
     )
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn old_config_without_subtasks_still_loads() {
-        let old = r#"{"pos_x":10.0,"alpha":200,"shortcut":"Ctrl+Shift+T","tasks":[{"id":1,"text":"hello","done":true}],"next_id":2}"#;
-        let c: Config = serde_json::from_str(old).unwrap();
-        assert_eq!(c.tasks.len(), 1);
-        assert!(c.tasks[0].done && c.tasks[0].subs.is_empty());
-        assert_eq!(c.bg_mode, 0);
-    }
-
-    #[test]
-    fn subtasks_survive_save_and_reload() {
-        let mut c = Config::default();
-        c.tasks.push(Task { id: 1, text: "parent".into(), done: false, open: true,
-            subs: vec![Sub { id: 2, text: "child".into(), done: true }, Sub { id: 3, text: "child 2".into(), done: false }] });
-        let json = serde_json::to_string(&c).unwrap();
-        let back: Config = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.tasks[0].subs.len(), 2);
-        assert!(back.tasks[0].subs[0].done);
-        assert!(!back.tasks[0].open); // expanded state is not persisted: starts collapsed
-    }
-
-    fn combo(t: &str) -> Combo { Combo::parse(t).unwrap() }
-
-    #[test]
-    fn combo_parses_formats_and_maps_to_windows_flags() {
-        let c = combo("Ctrl+Shift+R");
-        assert_eq!((c.ctrl, c.shift, c.alt, c.vk), (true, true, false, b'R'));
-        assert_eq!(c.fmt(), "Ctrl+Shift+R");
-        assert_eq!(c.mods(), MOD_CONTROL | MOD_SHIFT);
-        assert_eq!(combo("alt+ctrl+k").fmt(), "Ctrl+Alt+K");
-        assert_eq!(combo("Ctrl+Alt+K").mods(), MOD_CONTROL | MOD_ALT);
-        assert_eq!(combo("Ctrl+F9").vk, 0x78);
-        // every combination round-trips through the text stored in config.json
-        for t in ["Ctrl+Shift+T", "Ctrl+Alt+Comma", "Alt+Shift+F12", "Ctrl+Alt+Space", "Ctrl+Shift+5", "Alt+Backtick"] {
-            assert_eq!(Combo::parse(&combo(t).fmt()), Some(combo(t)), "{t}");
-        }
-    }
-
-    #[test]
-    fn old_style_or_broken_shortcuts_are_not_accepted() {
-        for t in ["Space·Space", "T·T·T", "Ctrl+A·Ctrl+B", "Win+Space+T", "Ctrl+Shift", "", "Ctrl+", "Ctrl+Nonsense", "Ctrl+T+R"] {
-            assert!(combo_from_config(t).is_none(), "{t}");
-        }
-        assert!(combo_from_config("F8").is_none()); // a bare key would be taken away from every app
-        assert!(combo_from_config("Ctrl+Shift+T").is_some());
-    }
-
-    #[test]
-    fn shortcut_validation() {
-        let v = |t: &str| validate_combo(&combo(t));
-        assert!(v("Ctrl+Shift+R").is_ok());
-        assert!(v("Ctrl+Shift+T").is_ok());
-        assert!(v("Ctrl+Alt+K").is_ok());
-        assert!(v("Alt+F9").is_ok());
-        assert!(v("Ctrl+F8").is_ok());
-        assert!(v("Shift+R").is_err());       // would fire while typing capitals
-        assert!(v("T").is_err());             // would fire while typing
-        assert!(v("F8").is_err());            // no modifier
-        assert!(v("Ctrl+C").is_err());        // copy
-        assert!(v("Ctrl+V").is_err());        // paste
-        assert!(v("Alt+F4").is_err());        // reserved
-        assert!(v("Alt+Tab").is_err());
-        assert!(v("Ctrl+Alt+Delete").is_err());
-        assert!(v("Ctrl+Shift+Esc").is_err());
-    }
-
-    #[test]
-    fn egui_keys_map_to_windows_virtual_keys() {
-        assert_eq!(key_to_vk(egui::Key::R), Some(b'R'));
-        assert_eq!(key_to_vk(egui::Key::Num7), Some(b'7'));
-        assert_eq!(key_to_vk(egui::Key::F1), Some(0x70));
-        assert_eq!(key_to_vk(egui::Key::F12), Some(0x7B));
-        assert_eq!(key_to_vk(egui::Key::Space), Some(0x20));
-        assert_eq!(key_to_vk(egui::Key::Comma), Some(0xBC));
-        assert_eq!(key_to_vk(egui::Key::F20), None);
-        // every mapped key has a readable name and survives a save / load
-        for k in egui::Key::ALL {
-            if let Some(vk) = key_to_vk(*k) {
-                assert!(!is_modifier_vk(vk));
-                let c = Combo { ctrl: true, shift: false, alt: true, vk };
-                assert_eq!(Combo::parse(&c.fmt()), Some(c), "{:?}", k);
-            }
-        }
-    }
-
-    #[test]
-    fn saved_shortcut_survives_config_save_and_load() {
-        let mut c = Config::default();
-        c.shortcut = combo("Ctrl+Shift+R").fmt();
-        let back: Config = serde_json::from_str(&serde_json::to_string_pretty(&c).unwrap()).unwrap();
-        assert_eq!(combo_from_config(&back.shortcut), Some(combo("Ctrl+Shift+R")));
-        // a config written by the previous version with a tap sequence loads and falls back to the default
-        let old = r#"{"shortcut":"Space·Space","tasks":[],"next_id":1}"#;
-        let c: Config = serde_json::from_str(old).unwrap();
-        assert!(combo_from_config(&c.shortcut).is_none());
-        assert_eq!(Config::default().shortcut, "Ctrl+Shift+T");
-    }
-
-    #[test]
-    fn parent_follows_subtasks_and_persists() {
-        let sub = |id, done| Sub { id, text: "s".into(), done };
-        let mut t = Task { id: 1, text: "p".into(), done: false, open: false, subs: vec![sub(2, true), sub(3, true)] };
-        sync_parent(&mut t);
-        assert!(t.done);                           // all subtasks done -> parent done
-        t.subs[1].done = false; sync_parent(&mut t);
-        assert!(!t.done);                          // one reopened -> parent reopened
-        t.subs[1].done = true; sync_parent(&mut t);
-        assert!(t.done);
-        t.subs.push(sub(4, false)); sync_parent(&mut t);
-        assert!(!t.done);                          // new open subtask -> parent open
-        t.subs.remove(2); sync_parent(&mut t);
-        assert!(t.done);                           // deleting the open one -> parent done again
-        // survives save + reload
-        let mut c = Config::default();
-        c.tasks.push(t);
-        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
-        assert!(back.tasks[0].done);
-        // no subtasks: state is left alone
-        let mut solo = Task { id: 9, text: "x".into(), done: true, open: false, subs: vec![] };
-        sync_parent(&mut solo);
-        assert!(solo.done);
-        let mut last = Task { id: 8, text: "y".into(), done: false, open: false, subs: vec![sub(1, false)] };
-        last.subs.remove(0); last.done = true; sync_parent(&mut last);
-        assert!(last.done);                        // removing the last subtask keeps the current state
-    }
-
-    #[test]
-    fn paths_are_shown_without_the_user_name() {
-        let sep = std::path::MAIN_SEPARATOR;
-        if let Some(cfgdir) = dirs::config_dir() {
-            let shown = private_path(&cfgdir.join("my-todo-widget"));
-            assert_eq!(shown, format!("%APPDATA%{sep}my-todo-widget"));
-            assert_eq!(private_path(&cfgdir.join("my-todo-widget").join("config.json")), format!("%APPDATA%{sep}my-todo-widget{sep}config.json"));
-        }
-        if let Some(home) = dirs::home_dir() {
-            let shown = private_path(&home.join("Documents"));
-            assert!(shown.starts_with("%USERPROFILE%") || shown.starts_with("%APPDATA%"));
-            assert!(!shown.contains(home.to_string_lossy().as_ref()));
-        }
-        // the real storage location is unchanged
-        assert!(data_dir().ends_with("my-todo-widget"));
-    }
-
-    #[test]
-    fn reordering_keeps_everything_and_persists() {
-        let mut v = vec![1, 2, 3, 4];
-        move_item(&mut v, 0, 2); assert_eq!(v, [2, 3, 1, 4]);
-        move_item(&mut v, 3, 0); assert_eq!(v, [4, 2, 3, 1]);
-        move_item(&mut v, 1, 1); assert_eq!(v, [4, 2, 3, 1]);   // no-op
-        move_item(&mut v, 9, 0); move_item(&mut v, 0, 9); assert_eq!(v, [4, 2, 3, 1]); // out of range: ignored
-        // a parent moves together with its subtasks; subtasks only reorder inside their parent
-        let sub = |id| Sub { id, text: format!("s{id}"), done: false };
-        let mut c = Config::default();
-        c.tasks.push(Task { id: 1, text: "a".into(), done: false, open: false, subs: vec![sub(10), sub(11), sub(12)] });
-        c.tasks.push(Task { id: 2, text: "b".into(), done: false, open: false, subs: vec![] });
-        move_item(&mut c.tasks, 0, 1);
-        move_item(&mut c.tasks[1].subs, 2, 0);
-        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
-        assert_eq!(back.tasks.iter().map(|t| t.id).collect::<Vec<_>>(), [2, 1]);
-        assert_eq!(back.tasks[1].subs.iter().map(|x| x.id).collect::<Vec<_>>(), [12, 10, 11]);
-        assert_eq!(back.tasks[0].subs.len(), 0);
-    }
-
-    #[test]
-    fn hidden_state_is_saved_and_old_configs_load() {
-        let mut c = Config::default();
-        c.hidden = vec![3, 7];
-        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
-        assert_eq!(back.hidden, vec![3, 7]);
-        let old: Config = serde_json::from_str(r#"{"tasks":[{"id":1,"text":"keep me"}],"next_id":2}"#).unwrap();
-        assert!(old.hidden.is_empty());
-        assert_eq!(old.tasks[0].text, "keep me"); // hiding never touches the text itself
-    }
-
-    /// Runs the new drawing helpers headlessly for a few frames (with the mouse over everything).
-    #[test]
-    fn new_widgets_draw_without_panicking() {
-        let ctx = egui::Context::default();
-        let pal = make_pal(false);
-        let accent = Color32::from_rgb(40, 120, 255);
-        for frame in 0..6 {
-            let mut input = egui::RawInput::default();
-            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(270.0, 400.0)));
-            input.events.push(egui::Event::PointerMoved(Pos2::new(60.0, 40.0 + frame as f32 * 5.0)));
-            let mut bar = None;
-            let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let out = egui::ScrollArea::vertical().id_salt("t").max_height(100.0).auto_shrink([false, true])
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .show(ui, |ui| {
-                            for k in 0..12 {
-                                ui.label(format!("row {k}"));
-                                let c = Pos2::new(ui.min_rect().left() - 4.5, ui.cursor().top());
-                                let _ = drag_handle(ui, egui::Id::new(("g", k)), c, 0.5, false, accent, pal);
-                            }
-                            let _ = plus_link(ui, "Add task", 13.0, accent, pal);
-                            for o in [0.0, 0.3, 0.7, 1.0] { eye_icon(ui.painter(), Pos2::new(30.0, 30.0), o, pal.faint); }
-                        });
-                    bar = left_bar(ui, &out, "bar", 7.0, accent, pal);
-                    paint_ghost(ctx, "a long long long long long long long long dragged task title", Rect::from_min_size(Pos2::new(10.0, 50.0), Vec2::new(200.0, 26.0)), accent, pal);
-                });
-            });
-            assert!(bar.is_none()); // not dragging: the bar only reports while it is being dragged
-        }
-    }
-
-    #[test]
-    fn hex_colors() {
-        assert_eq!(parse_hex("#FF8000"), Some([255, 128, 0]));
-        assert_eq!(parse_hex("zzzzzz"), None);
-        assert_eq!(parse_hex("#fff"), None);
-    }
-}
-
+mod tests;

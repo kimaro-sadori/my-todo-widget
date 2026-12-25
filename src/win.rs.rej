@@ -1,0 +1,28 @@
+diff a/src/win.rs b/src/win.rs	(rejected hunks)
+@@ -30,6 +30,7 @@
+         fn SystemParametersInfoW(action: u32, p: u32, out: *mut i32, ini: u32) -> i32;
+         fn GetSystemMetrics(i: i32) -> i32;
+         fn MessageBeep(kind: u32) -> i32;
++        fn GetAsyncKeyState(vk: i32) -> i16;
+     }
+     #[link(name = "gdi32")]
+     extern "system" {
+@@ -105,6 +106,10 @@
+     }
+     pub fn remote_session() -> bool { unsafe { GetSystemMetrics(0x1000) != 0 } }
+     pub fn beep() { unsafe { MessageBeep(0x40); } }
++    /// Is the primary mouse button physically held? (Also true during a Windows window move.)
++    pub fn button_down() -> bool {
++        unsafe { GetAsyncKeyState(if GetSystemMetrics(23) != 0 { 2 } else { 1 }) < 0 }
++    }
+     pub fn set_autostart(on: bool) {
+         let key = (0x8000_0001u32 as i32) as isize; // HKEY_CURRENT_USER
+         let sub = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+@@ -133,6 +138,7 @@
+     pub fn animations_enabled() -> bool { true }
+     pub fn remote_session() -> bool { false }
+     pub fn beep() {}
++    pub fn button_down() -> bool { false }
+     pub fn set_autostart(_on: bool) {}
+ }
+ pub use imp::*;

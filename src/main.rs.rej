@@ -1,0 +1,118 @@
+diff a/src/main.rs b/src/main.rs	(rejected hunks)
+@@ -960,6 +960,7 @@
+     sent_n: u32,                 // frames since it was requested
+     sa_want: f32,                // task list height wanted on the previous frame (the list is sized by this, not by the window)
+     sa_want_cfg: bool,           // show_settings state that sa_want was measured in
++    release_drag: bool,          // Windows swallows the button release after a window move
+     set_prev: bool,              // the settings panel was open on the previous frame
+     share_until: f64,            // "Download link copied!" is shown until this time
+     measured: bool,              // the card has been laid out at least once (even if it starts hidden)
+@@ -1066,7 +1067,7 @@
+         let alarm = Alarm::start(shared.clone(), egui_ctx.clone());
+         let width_edit = cfg.width;
+         Self {
+-            alarm, timer_edit: None, timer_buf: "25:00".into(), timer_down: true, timer_hm: false, timer_error: None, pulse_until: 0.0,
++            release_drag: false, alarm, timer_edit: None, timer_buf: "25:00".into(), timer_down: true, timer_hm: false, timer_error: None, pulse_until: 0.0,
+             slide_p: if start_hidden { 0.0 } else { 1.0 }, sliding: false, clip_last: (-1, -1, -1, win::Area::default()), width_edit, notice: None,
+             cfg, shared, new_task: String::new(), show_settings: false, recording: false, rec_error: None,
+             visible: !start_hidden, applied_visible: None, needs_save,
+@@ -1228,6 +1229,14 @@
+         egui::Rgba::TRANSPARENT.to_array()
+     }
+ 
++    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
++        // without this egui still believes the button is held: stuck highlights, lost clicks, no second drag
++        if std::mem::take(&mut self.release_drag) {
++            let pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
++            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
++        }
++    }
++
+     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+         self.step(ctx);
+     }
+@@ -1384,12 +1393,6 @@
+                 ui.style_mut().interaction.selectable_labels = false;
+                 let panel = ui.max_rect();
+ 
+-                // drag from anywhere on the card
+-                let bg = ui.interact(panel, ui.id().with("bg"), Sense::drag());
+-                if bg.drag_started() {
+-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+-                }
+-
+                 let use_img = self.cfg.bg_mode == 2 && self.bg_tex.is_some();
+                 let base = if self.cfg.bg_mode == 1 {
+                     Color32::from_rgb(self.cfg.bg_color[0], self.cfg.bg_color[1], self.cfg.bg_color[2])
+@@ -1413,6 +1416,14 @@
+                     .inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 10.0, bottom: 10.0 })
+                     .show(&mut tall, |ui| {
+                         ui.set_min_width(ui.available_width());
++                        // drag from anywhere on the card: registered inside it and before its contents,
++                        // so it is above the backgrounds and below every button
++                        let card_rect = Rect::from_min_size(panel.min, Vec2::new(width, self.card_h));
++                        if ui.interact(card_rect, egui::Id::new("card_drag"), Sense::drag()).drag_started_by(egui::PointerButton::Primary) {
++                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
++                            self.release_drag = true;
++                            ctx.request_repaint();
++                        }
+                         let mon_y = work.height();
+                         if (mon_y - self.last_mon_y).abs() > 0.5 { self.last_mon_y = mon_y; ctx.request_repaint(); }
+ 
+@@ -1707,8 +1718,8 @@
+                         }
+                     });
+                 let chrome = (fr.response.rect.height() - sa_h).max(0.0);
+-                // the window is exactly as big as the card: no transparent overhang
+-                self.card_h = chrome + view_h;
++                // exactly what was painted this frame, so the clip never cuts a half-updated card
++                self.card_h = fr.response.rect.height();
+                 self.want_h = self.card_h;
+                 if !self.show_settings && sa_h > 0.0 { self.chrome_h = chrome; }
+                 self.measured = true;
+@@ -1778,12 +1789,15 @@
+         if let Some(inner) = inner {
+             let m = self.cfg.margin;
+             let need = self.want_h.clamp(36.0, (work.height() - 2.0 * m).max(120.0));
+-            if (inner.height() - need).abs() > 1.0 || (inner.width() - width).abs() > 1.0 {
++            // The window keeps one height and is clipped (painting and clicks) to the card, so it is
++            // not resized while content animates: that resize is what showed stretched, half-drawn frames.
++            let tall = if have_window { work.height().max(need) } else { need };
++            if (inner.height() - tall).abs() > 1.0 || (inner.width() - width).abs() > 1.0 {
+                 self.sent_n = self.sent_n.saturating_add(1);
+-                let changed = (self.sent_h - need).abs() > 0.5 || (self.sent_w - width).abs() > 0.5;
++                let changed = (self.sent_h - tall).abs() > 0.5 || (self.sent_w - width).abs() > 0.5;
+                 if changed || self.sent_n == 13 {
+-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(width, need)));
+-                    self.sent_h = need;
++                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(width, tall)));
++                    self.sent_h = tall;
+                     self.sent_w = width;
+                     if changed { self.sent_n = 0; }
+                     self.settle_until = now + 0.4;
+@@ -1812,6 +1826,8 @@
+                 self.grace = now + 0.6;
+             } else if self.slide_p >= 1.0 && now > self.grace {
+                 let cur = inner.min;
++                let held = win::button_down();
++                if held && self.pos_dirty { ctx.request_repaint_after(Duration::from_millis(100)); } // only during a move
+                 if (cur - self.last_pos).length() > 0.5 {
+                     self.still = 0;
+                     self.cfg.pos_x = cur.x;
+@@ -1823,14 +1839,14 @@
+                     ctx.request_repaint();
+                 }
+                 let clamped = fit(cur);
+-                if (clamped - cur).length() > 1.0 && !ctx.input(|i| i.pointer.any_down()) {
++                if (clamped - cur).length() > 1.0 && !held {
+                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(clamped));
+                     self.cfg.pos_x = clamped.x;
+                     self.cfg.pos_y = clamped.y;
+                     self.pos_dirty = true;
+                 }
+                 self.last_pos = cur;
+-                if self.pos_dirty && self.still >= 5 {
++                if self.pos_dirty && self.still >= 5 && !held {
+                     self.pos_dirty = false;
+                     self.needs_save = true;
+                 }

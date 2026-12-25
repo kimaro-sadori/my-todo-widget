@@ -3,7 +3,7 @@
 ; Output: dist\my-todo-widget-setup-<version>.exe
 
 #define MyAppName "My Todo Widget"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "3.0.0"
 #define MyAppExe "my-todo-widget.exe"
 
 [Setup]
@@ -100,6 +100,7 @@ begin
         DeleteFile(d + '\config.json');
         DeleteFile(d + '\config.json.bak');
         DeleteFile(d + '\config.json.tmp');
+        DeleteFile(d + '\config.json.corrupt');
         DeleteFile(d + '\background.jpg');
         DeleteFile(d + '\background.tmp.jpg');
         RemoveDir(d);

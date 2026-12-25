@@ -1,0 +1,41 @@
+diff a/src/list.rs b/src/list.rs	(rejected hunks)
+@@ -20,6 +20,15 @@
+ /// Indentation per level shrinks and is capped, so deep trees stay inside the widget.
+ pub(crate) fn indent(depth: usize) -> f32 { [0.0, 26.0, 40.0, 50.0, 58.0, 64.0][depth.min(5)] }
+ 
++/// Painted arrow: the bundled fonts have no arrow glyphs (they show as a square).
++fn arrow(p: &egui::Painter, c: Pos2, down: bool, col: Color32) {
++    let s = if down { 1.0 } else { -1.0 };
++    let st = Stroke::new(1.3_f32, col);
++    p.line_segment([c + Vec2::new(0.0, -4.0), c + Vec2::new(0.0, 4.0)], st);
++    p.line_segment([c + Vec2::new(-2.5, 1.5 * s), c + Vec2::new(0.0, 4.0 * s)], st);
++    p.line_segment([c + Vec2::new(2.5, 1.5 * s), c + Vec2::new(0.0, 4.0 * s)], st);
++}
++
+ /// Clock (hidden until the row is hovered) or, once a timer exists, arrow + time.
+ fn timer_button(ui: &mut egui::Ui, t: Option<&Timer>, row_hv: f32, d: &Draw) -> egui::Response {
+     let w = if t.is_some() { 52.0 } else { 18.0 };
+@@ -30,11 +39,7 @@
+         Some(t) => {
+             let col = if t.finished { d.accent } else if t.started_ms.is_some() { mix(d.pal.ink, d.accent, own) } else { mix(d.pal.muted, d.accent, own) };
+             let c = Pos2::new(rect.left() + 4.0, rect.center().y);
+-            let s = if t.down { 1.0 } else { -1.0 };
+-            let st = Stroke::new(1.3_f32, col);
+-            p.line_segment([c + Vec2::new(0.0, -4.0), c + Vec2::new(0.0, 4.0)], st);
+-            p.line_segment([c + Vec2::new(-2.5, 1.5 * s), c + Vec2::new(0.0, 4.0 * s)], st);
+-            p.line_segment([c + Vec2::new(2.5, 1.5 * s), c + Vec2::new(0.0, 4.0 * s)], st);
++            arrow(p, c, t.down, col);
+             p.text(Pos2::new(rect.left() + 10.0, rect.center().y), egui::Align2::LEFT_CENTER,
+                    model::fmt_secs(t.shown_secs(d.now_ms)), egui::FontId::monospace(10.0), col);
+         }
+@@ -197,7 +202,9 @@
+                 ui.vertical(|ui| {
+                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                     ui.horizontal_wrapped(|ui| {
+-                        if ui.small_button(if self.timer_down { "↓ Down" } else { "↑ Up" }).clicked() { self.timer_down = !self.timer_down; }
++                        let dir = ui.small_button(if self.timer_down { "     Down" } else { "     Up" });
++                        arrow(ui.painter(), Pos2::new(dir.rect.left() + 9.0, dir.rect.center().y), self.timer_down, ui.visuals().text_color());
++                        if dir.clicked() { self.timer_down = !self.timer_down; }
+                         if self.timer_down {
+                             if ui.small_button(if self.timer_hm { "hh:mm" } else { "mm:ss" }).clicked() { self.timer_hm = !self.timer_hm; }
+                             ui.add(egui::TextEdit::singleline(&mut self.timer_buf).desired_width(48.0));
